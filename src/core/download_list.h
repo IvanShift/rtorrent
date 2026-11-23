@@ -90,6 +90,7 @@ public:
   void                close_files(Download* d);
   void                close_quick(Download* d);
   void                close_throw(Download* d);
+  void                close_keep_hash_queue(Download* d);
 
   void                resume(Download* d, int flags = 0, bool keep_files = false);
   void                pause(Download* d, int flags = 0);
@@ -156,6 +157,8 @@ private:
 
   void                process_meta_download(Download* d);
   void                erase_meta_placeholder(Download* d);
+
+  bool                m_clearing{};
 };
 
 }

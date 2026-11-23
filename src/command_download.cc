@@ -5076,7 +5076,7 @@ initialize_command_download() {
   CMD2_DL_V("d.close", [](core::Download* download, const torrent::Object&) {
     if (!stop_intent::suppressed()) stop_intent::record(download);
     stop_intent::ScopedSuppress suppress;
-    control->core()->download_list()->close_throw(download);
+    control->core()->download_list()->close_keep_hash_queue(download);
   });
   CMD2_DL_V("d.close.directly", [](core::Download* download, const torrent::Object&) {
     if (!stop_intent::suppressed()) stop_intent::record(download);
