@@ -23,6 +23,7 @@
 #include <torrent/object.h>
 
 #include <torrent/torrent.h>
+#include <torrent/system/callbacks.h>
 #include <torrent/system/scheduler.h>
 #include <torrent/utils/log.h>
 #include <vector>
@@ -229,6 +230,20 @@ walk_hashing(core::Download* download) {
 
   for (auto& slot : view->signal_changed())
     slot();
+}
+
+void
+cleanup_local_manager(core::Manager& manager, core::View* hashing,
+                      torrent::system::SchedulerEntry* slice, torrent::system::SchedulerEntry* record) {
+  opened_action = {};
+  queued_action = {};
+  event_action = {};
+  torrent::this_thread::scheduler()->erase(slice);
+  torrent::this_thread::scheduler()->erase(record);
+  hashing->signal_changed().clear();
+  while (hashing->begin_visible() != hashing->end_filtered())
+    hashing->erase(hashing->begin_visible()->get());
+  manager.download_list()->clear();
 }
 
 void
@@ -584,6 +599,44 @@ TestCommandEvents::test_startup_record_guards() {
 }
 
 void
+TestCommandEvents::test_hashing_pass_refuses_shutdown() {
+  core::Manager manager;
+  auto hashing = *control->view_manager()->insert("hashing");
+  auto downloads = insert_downloads(1, missing_file, manager.download_list());
+  manager.set_hashing_view(hashing);
+  utils::scope_guard cleanup([&manager, hashing]() { cleanup_local_manager(manager, hashing, &manager.m_task_hashing_slice, &manager.m_task_startup_record); });
+  utils::scope_guard restore([]() { control->m_shutdown_received = false; control->m_shutdown_quick = false; });
+  manager.m_session_begin = std::chrono::steady_clock::now();
+  control->m_shutdown_received = true;
+  hashing->signal_changed().front()();
+  CPPUNIT_ASSERT(!manager.m_session_walk_seen);
+  CPPUNIT_ASSERT(!downloads[0]->is_open());
+  control->m_shutdown_received = false;
+  control->m_shutdown_quick = true;
+  hashing->signal_changed().front()();
+  CPPUNIT_ASSERT(!manager.m_session_walk_seen);
+  CPPUNIT_ASSERT(!downloads[0]->is_open());
+  control->m_shutdown_quick = false;
+  const auto yield = rpc::call_command_value("pieces.hash.slice_yield");
+  const auto slice = rpc::call_command_value("pieces.hash.slice_ms");
+  utils::scope_guard settings([yield, slice]() {
+    rpc::call_command_set_value("pieces.hash.slice_yield.set", yield);
+    rpc::call_command_set_value("pieces.hash.slice_ms.set", slice);
+  });
+  rpc::call_command_set_value("pieces.hash.slice_yield.set", 1);
+  rpc::call_command_set_value("pieces.hash.slice_ms.set", 0);
+  auto callback_id = torrent::system::make_callback_id();
+  utils::scope_guard cancel([&callback_id]() { torrent::this_thread::thread()->cancel_callback(callback_id); });
+  torrent::this_thread::thread()->callback_interrupt(callback_id, []() { control->m_shutdown_received = true; });
+  hashing->signal_changed().front()();
+  CPPUNIT_ASSERT(!downloads[0]->is_open());
+  control->m_shutdown_received = false;
+  torrent::this_thread::thread()->callback_interrupt(callback_id, []() { control->m_shutdown_quick = true; });
+  hashing->signal_changed().front()();
+  CPPUNIT_ASSERT(!downloads[0]->is_open());
+}
+
+void
 TestCommandEvents::test_startup_record_clamps_slice_ms() {
   auto core     = control->core();
   auto written  = core->m_startup_written;
@@ -861,6 +914,7 @@ TestCommandEvents::test_hashing_pass_stops_after_view_change() {
   auto hashing = *control->view_manager()->insert("hashing");
   auto downloads = insert_downloads(1, missing_file, manager.download_list());
   manager.set_hashing_view(hashing);
+  utils::scope_guard cleanup([&manager, hashing]() { cleanup_local_manager(manager, hashing, &manager.m_task_hashing_slice, &manager.m_task_startup_record); });
   opened_action = [&](core::Download* download) {
     if (download == downloads[0])
       manager.download_list()->erase_ptr(downloads[2]);
@@ -872,7 +926,6 @@ TestCommandEvents::test_hashing_pass_stops_after_view_change() {
   CPPUNIT_ASSERT(!downloads[1]->is_open());
   CPPUNIT_ASSERT_EQUAL(size_t(4), manager.download_list()->size());
   downloads[0]->download()->close();
-  manager.download_list()->clear();
 }
 
 void
@@ -882,6 +935,7 @@ TestCommandEvents::test_hashing_pass_stops_after_same_size_view_change() {
   auto downloads = insert_downloads(1, missing_file, manager.download_list());
   hashing->set_not_visible(downloads[4]);
   manager.set_hashing_view(hashing);
+  utils::scope_guard cleanup([&manager, hashing]() { cleanup_local_manager(manager, hashing, &manager.m_task_hashing_slice, &manager.m_task_startup_record); });
   opened_action = [&](core::Download* download) {
     if (download == downloads[0]) {
       hashing->set_not_visible(downloads[0]);
@@ -896,7 +950,6 @@ TestCommandEvents::test_hashing_pass_stops_after_same_size_view_change() {
   CPPUNIT_ASSERT(!downloads[1]->is_hash_failed());
   CPPUNIT_ASSERT_EQUAL(size_t(4), hashing->size_visible());
   downloads[0]->download()->close();
-  manager.download_list()->clear();
 }
 
 void
@@ -905,6 +958,7 @@ TestCommandEvents::test_hashing_pass_logs_failure_after_view_change() {
   auto hashing = *control->view_manager()->insert("hashing");
   auto downloads = insert_downloads(1, missing_file, manager.download_list());
   manager.set_hashing_view(hashing);
+  utils::scope_guard cleanup([&manager, hashing]() { cleanup_local_manager(manager, hashing, &manager.m_task_hashing_slice, &manager.m_task_startup_record); });
   torrent::log_open_output("test_events_log", [](const char* data, size_t size, int) { captured_log.append(data, size); });
   torrent::log_add_group_output(torrent::LOG_TORRENT_EVENTS, "test_events_log");
   opened_action = [&](core::Download* download) {
@@ -919,17 +973,25 @@ TestCommandEvents::test_hashing_pass_logs_failure_after_view_change() {
   CPPUNIT_ASSERT(!downloads[1]->is_open());
   CPPUNIT_ASSERT_MESSAGE(captured_log, captured_log.find("hashing failed : controlled hashing failure") != std::string::npos);
   downloads[0]->download()->close();
-  manager.download_list()->clear();
 }
 
 void
 TestCommandEvents::test_hashing_pass_skips_downloads_removed_by_callbacks() {
+  const auto yield = rpc::call_command_value("pieces.hash.slice_yield");
+  utils::scope_guard restore_yield([yield]() { rpc::call_command_set_value("pieces.hash.slice_yield.set", yield); });
+  rpc::call_command_set_value("pieces.hash.slice_yield.set", 1);
+  const auto slice_ms = rpc::call_command_value("pieces.hash.slice_ms");
+  utils::scope_guard restore_slice([slice_ms]() { rpc::call_command_set_value("pieces.hash.slice_ms.set", slice_ms); });
+  rpc::call_command_set_value("pieces.hash.slice_ms.set", 0);
   core::Manager manager;
   auto hashing = *control->view_manager()->insert("hashing");
   auto downloads = insert_downloads(1, missing_file, manager.download_list());
   manager.set_hashing_view(hashing);
+  utils::scope_guard cleanup([&manager, hashing]() { cleanup_local_manager(manager, hashing, &manager.m_task_hashing_slice, &manager.m_task_startup_record); });
+  auto callback_id = torrent::system::make_callback_id();
+  utils::scope_guard cancel([&callback_id]() { torrent::this_thread::thread()->cancel_callback(callback_id); });
 
-  torrent::this_thread::thread()->callback_interrupt([&]() {
+  torrent::this_thread::thread()->callback_interrupt(callback_id, [&]() {
       manager.download_list()->erase_ptr(downloads[1]);
       hashing->set_not_visible(downloads[2]);
     });
@@ -944,19 +1006,26 @@ TestCommandEvents::test_hashing_pass_skips_downloads_removed_by_callbacks() {
 
   for (auto download : {downloads[0], downloads[3], downloads[4]})
     download->download()->close();
-
-  manager.download_list()->clear();
 }
 
 void
 TestCommandEvents::test_hashing_pass_runs_callbacks_between_downloads() {
+  const auto yield = rpc::call_command_value("pieces.hash.slice_yield");
+  utils::scope_guard restore_yield([yield]() { rpc::call_command_set_value("pieces.hash.slice_yield.set", yield); });
+  rpc::call_command_set_value("pieces.hash.slice_yield.set", 1);
+  const auto slice_ms = rpc::call_command_value("pieces.hash.slice_ms");
+  utils::scope_guard restore_slice([slice_ms]() { rpc::call_command_set_value("pieces.hash.slice_ms.set", slice_ms); });
+  rpc::call_command_set_value("pieces.hash.slice_ms.set", 0);
   core::Manager manager;
   auto hashing = *control->view_manager()->insert("hashing");
   auto downloads = insert_downloads(1, missing_file, manager.download_list());
   manager.set_hashing_view(hashing);
+  utils::scope_guard cleanup([&manager, hashing]() { cleanup_local_manager(manager, hashing, &manager.m_task_hashing_slice, &manager.m_task_startup_record); });
+  auto callback_id = torrent::system::make_callback_id();
+  utils::scope_guard cancel([&callback_id]() { torrent::this_thread::thread()->cancel_callback(callback_id); });
   opened_action = [&](core::Download* download) {
     if (download == downloads[0])
-      torrent::this_thread::thread()->callback_interrupt([&]() { manager.download_list()->erase_ptr(downloads[2]); });
+      torrent::this_thread::thread()->callback_interrupt(callback_id, [&]() { manager.download_list()->erase_ptr(downloads[2]); });
   };
 
   hashing->signal_changed().front()();
@@ -969,20 +1038,27 @@ TestCommandEvents::test_hashing_pass_runs_callbacks_between_downloads() {
 
   for (auto download : {downloads[0], downloads[1], downloads[3], downloads[4]})
     download->download()->close();
-
-  manager.download_list()->clear();
 }
 
 void
 TestCommandEvents::test_hashing_pass_leaves_added_downloads_for_the_next_call() {
+  const auto yield = rpc::call_command_value("pieces.hash.slice_yield");
+  utils::scope_guard restore_yield([yield]() { rpc::call_command_set_value("pieces.hash.slice_yield.set", yield); });
+  rpc::call_command_set_value("pieces.hash.slice_yield.set", 1);
+  const auto slice_ms = rpc::call_command_value("pieces.hash.slice_ms");
+  utils::scope_guard restore_slice([slice_ms]() { rpc::call_command_set_value("pieces.hash.slice_ms.set", slice_ms); });
+  rpc::call_command_set_value("pieces.hash.slice_ms.set", 0);
   core::Manager manager;
   auto hashing = *control->view_manager()->insert("hashing");
   auto downloads = insert_downloads(1, missing_file, manager.download_list(), 0, 2);
   manager.set_hashing_view(hashing);
+  utils::scope_guard cleanup([&manager, hashing]() { cleanup_local_manager(manager, hashing, &manager.m_task_hashing_slice, &manager.m_task_startup_record); });
+  auto callback_id = torrent::system::make_callback_id();
+  utils::scope_guard cancel([&callback_id]() { torrent::this_thread::thread()->cancel_callback(callback_id); });
 
   core::Download* added = nullptr;
 
-  torrent::this_thread::thread()->callback_interrupt([&]() {
+  torrent::this_thread::thread()->callback_interrupt(callback_id, [&]() {
       added = insert_downloads(1, missing_file, manager.download_list(), 2, 1)[0];
     });
 
@@ -999,8 +1075,6 @@ TestCommandEvents::test_hashing_pass_leaves_added_downloads_for_the_next_call() 
 
   for (auto download : {downloads[0], downloads[1], added})
     download->download()->close();
-
-  manager.download_list()->clear();
 }
 
 void
@@ -1033,6 +1107,8 @@ void
 TestCommandEvents::test_meta_download_stops_after_stop_handler_erases() {
   auto downloads = insert_downloads(1, missing_file);
   mark_hash_checked(downloads[0], true);
+  auto& meta = downloads[0]->bencode()->insert_key("rtorrent_meta_download", torrent::Object::create_map());
+  meta.insert_key("start", int64_t{1});
   const_cast<torrent::DownloadInfo*>(downloads[0]->info())->set_flags(torrent::DownloadInfo::flag_meta_download);
   insert_hidden_view("stopped", downloads)->set_event_added(torrent::Object(std::string(event_command) + "="));
   control->view_manager()->insert("active");
@@ -1049,6 +1125,8 @@ void
 TestCommandEvents::test_meta_download_stops_after_close_handler_erases() {
   auto downloads = insert_downloads(1, missing_file);
   mark_hash_checked(downloads[0], true);
+  auto& meta = downloads[0]->bencode()->insert_key("rtorrent_meta_download", torrent::Object::create_map());
+  meta.insert_key("start", int64_t{1});
   const_cast<torrent::DownloadInfo*>(downloads[0]->info())->set_flags(torrent::DownloadInfo::flag_meta_download);
   insert_hidden_view("stopped", downloads);
   control->view_manager()->insert("active");
@@ -1068,6 +1146,7 @@ TestCommandEvents::test_hashing_pass_stops_after_reallocated_view() {
   control->view_manager()->insert("active");
   auto downloads = insert_downloads(1, missing_file, manager.download_list());
   manager.set_hashing_view(hashing);
+  utils::scope_guard cleanup([&manager, hashing]() { cleanup_local_manager(manager, hashing, &manager.m_task_hashing_slice, &manager.m_task_startup_record); });
   auto storage = [&] { return static_cast<const void*>(&*hashing->begin_visible()); };
   auto original_storage = storage();
   bool moved = false;
@@ -1089,16 +1168,19 @@ TestCommandEvents::test_hashing_pass_stops_after_reallocated_view() {
   CPPUNIT_ASSERT_EQUAL(size_t(5), hashing->size_visible());
   CPPUNIT_ASSERT(!downloads[1]->is_open());
   CPPUNIT_ASSERT(!downloads[1]->is_hash_failed());
-  manager.download_list()->clear();
 }
 
 void
 TestCommandEvents::test_hashing_pass_survives_hidden_additions_in_opened_handler() {
+  const auto slice_ms = rpc::call_command_value("pieces.hash.slice_ms");
+  utils::scope_guard restore([slice_ms]() { rpc::call_command_set_value("pieces.hash.slice_ms.set", slice_ms); });
+  rpc::call_command_set_value("pieces.hash.slice_ms.set", 0);
   core::Manager manager;
   auto hashing = *control->view_manager()->insert("hashing");
   control->view_manager()->insert("active");
   auto downloads = insert_downloads(1, missing_file, manager.download_list());
   manager.set_hashing_view(hashing);
+  utils::scope_guard cleanup([&manager, hashing]() { cleanup_local_manager(manager, hashing, &manager.m_task_hashing_slice, &manager.m_task_startup_record); });
   auto storage = [&] { return static_cast<const void*>(&*hashing->begin_visible()); };
   auto original_storage = storage();
   bool moved = false;
@@ -1117,7 +1199,6 @@ TestCommandEvents::test_hashing_pass_survives_hidden_additions_in_opened_handler
   CPPUNIT_ASSERT(moved);
   CPPUNIT_ASSERT_EQUAL(size_t(5), hashing->size_visible());
   CPPUNIT_ASSERT(downloads[0]->is_open());
-  manager.download_list()->clear();
 }
 
 void

@@ -25,6 +25,7 @@
 #include <torrent/utils/chrono.h>
 #include <torrent/system/thread.h>
 #include <torrent/utils/log.h>
+#include <torrent/utils/functional.h>
 #include <torrent/utils/string_manip.h>
 
 #include "rpc/parse_commands.h"
@@ -414,6 +415,29 @@ hashing_slice_ms() {
 }
 
 void
+Manager::startup_session_begin() {
+  m_session_begin = std::chrono::steady_clock::now();
+}
+
+void
+Manager::startup_open(Download* download) {
+  if (m_startup_written) {
+    m_download_list->open_throw(download);
+    return;
+  }
+
+  auto sample = std::make_pair(std::chrono::steady_clock::now(), download->download()->file_list()->size_files());
+  auto measure = torrent::utils::scope_guard([this, &sample]() {
+    auto elapsed = std::chrono::steady_clock::now() - sample.first;
+    if (elapsed >= m_startup_longest) {
+      m_startup_longest = elapsed;
+      m_startup_longest_files = sample.second;
+    }
+  });
+  m_download_list->open_throw(download);
+}
+
+void
 Manager::startup_record_walk(std::chrono::microseconds begin, int opened, bool finished) {
   if (m_startup_written)
     return;
@@ -440,13 +464,20 @@ Manager::startup_record_write() {
     return;
 
   m_startup_written = true;
+  if (!m_session_walk_seen && m_session_begin != std::chrono::steady_clock::time_point{}) {
+    m_session_duration = std::chrono::steady_clock::now() - m_session_begin;
+    m_session_walk_seen = true;
+  }
 
   auto total = m_startup_slices == 0 ? 0 : (torrent::utils::time_since_epoch() - m_startup_begin).count() / 1000;
 
-  lt_log_print(torrent::LOG_ERRORS, "startup-load: %s downloads=%u slices=%u total_ms=%lld files_opened=%llu files_closed=%llu",
+  lt_log_print(torrent::LOG_ERRORS, "startup-load: %s downloads=%u slices=%u total_ms=%lld files_opened=%llu files_closed=%llu session_ms=%lld longest_ms=%lld longest_files=%llu",
                m_startup_settings.c_str(), m_startup_downloads, m_startup_slices, (long long)total,
                (unsigned long long)torrent::file_manager()->files_opened_counter(),
-               (unsigned long long)torrent::file_manager()->files_closed_counter());
+               (unsigned long long)torrent::file_manager()->files_closed_counter(),
+               (long long)std::chrono::duration_cast<std::chrono::milliseconds>(m_session_duration).count(),
+               (long long)std::chrono::duration_cast<std::chrono::milliseconds>(m_startup_longest).count(),
+               (unsigned long long)m_startup_longest_files);
 }
 
 // DownloadList's hashing related functions don't actually start the
@@ -456,8 +487,14 @@ void
 Manager::receive_hashing_changed() {
   constexpr auto hashing_failed_message = "Hashing failed: ";
 
-  if (m_task_hashing_slice.is_scheduled())
+  if (m_task_hashing_slice.is_scheduled() || control->is_shutdown_received() || control->is_shutdown_started())
     return;
+
+  if (!m_session_walk_seen && m_session_begin != std::chrono::steady_clock::time_point{} &&
+      m_hashingView->size_visible() != 0) {
+    m_session_duration = std::chrono::steady_clock::now() - m_session_begin;
+    m_session_walk_seen = true;
+  }
 
   bool foundHashing = false;
 
@@ -482,7 +519,11 @@ Manager::receive_hashing_changed() {
     auto download = itr->get();
     auto lifetime = download->lifetime();
 
-    torrent::this_thread::thread()->process_interrupt_callbacks();
+    if (yield && budget.count() == 0)
+      torrent::this_thread::thread()->process_interrupt_callbacks();
+
+    if (control->is_shutdown_received() || control->is_shutdown_started())
+      return;
 
     if (lifetime.expired())
       continue;
@@ -525,7 +566,10 @@ Manager::receive_hashing_changed() {
 
       bool closed = !(*itr)->is_open();
       opened += closed;
-      m_download_list->open_throw(itr->get());
+      if (closed)
+        startup_open(itr->get());
+      else
+        m_download_list->open_throw(itr->get());
 
       if (changed())
         return;

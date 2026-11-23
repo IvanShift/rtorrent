@@ -4079,14 +4079,22 @@ def startup_load_record(daemon):
     # One record per process, also for an empty session, and none for a later start. libtorrent
     # keeps the files of the quick checks open on start: one open per payload file.
     daemon.wait(lambda: startup_records(daemon), 'record of the empty session')
-    assert startup_records(daemon)[0].endswith('downloads=0 slices=0 total_ms=0 files_opened=0 files_closed=0'), \
-        startup_records(daemon)
-    hashes = [payload_torrent(daemon, 'record-%d' % i, {'a/f0': b'a' * 1000, 'b/f1': b'b' * 2000, 'f2': b'c' * 3000})
-              for i in range(3)]
-    restart_clean(daemon)
+    empty = startup_records(daemon)[0]
+    assert 'downloads=0 slices=0 total_ms=0 files_opened=0 files_closed=0' in empty, empty
+    assert re.search(r' session_ms=\d+ longest_ms=0 longest_files=0$', empty), empty
+    file_counts = [1, 3, 5]
+    hashes = [payload_torrent(daemon, 'record-%d' % i,
+                              {'f%d' % j: bytes([65 + j]) * 1000 for j in range(count)})
+              for i, count in enumerate(file_counts)]
+    restart_clean(daemon, 'method.set_key=event.download.inserted_session,slow_session,"execute.throw=sleep,0.15"',
+                  'method.insert=e3.extra,simple,"execute.throw=sleep,0.20"',
+                  'method.set_key=event.download.opened,slow,"execute.throw=sleep,0.15"',
+                  'method.set_key=event.download.opened,extra,"branch=\\"equal=d.hash=,cat=' + hashes[2] + '\\",e3.extra=,cat=1"')
     record = startup_records(daemon)
-    assert len(record) == 1 and ' slice_ms=100 slice_yield=0 skip_unchanged_save=1 downloads=3 slices=1 ' in ' ' + record[0] \
-        and record[0].endswith(' files_opened=9 files_closed=0'), record
+    assert len(record) == 1 and ' slice_ms=100 slice_yield=0 skip_unchanged_save=1 downloads=3 slices=3 ' in ' ' + record[0] \
+        and ' files_opened=9 files_closed=0 ' in record[0], record
+    timings = re.search(r' session_ms=(\d+) longest_ms=(\d+) longest_files=(\d+)$', record[0])
+    assert timings and int(timings[1]) >= 100 and int(timings[2]) >= 300 and int(timings[3]) == 5, record
     assert [daemon.call('d.is_active', hash_) for hash_ in hashes] == [1, 1, 1]
     daemon.call('d.stop', hashes[0])
     daemon.call('d.close', hashes[0])
@@ -4094,6 +4102,17 @@ def startup_load_record(daemon):
     daemon.wait(lambda: daemon.call('d.is_active', hashes[0]) == 1, 'later start')
     time.sleep(.5)
     assert startup_records(daemon) == record, startup_records(daemon)
+
+
+def startup_preopened_record(daemon):
+    hash_ = payload_torrent(daemon, 'preopened', {'a': b'A' * 1024, 'b': b'B' * 2048})
+    restart_clean(daemon, 'method.set_key=event.download.inserted_session,0_delay,"execute.throw=sleep,0.15"',
+                  'method.set_key=event.download.inserted_session,1_open,d.open=')
+    record = startup_records(daemon)
+    assert daemon.call('d.is_active', hash_) == 1
+    assert len(record) == 1 and ' downloads=0 slices=0 ' in record[0], record
+    timings = re.search(r' session_ms=(\d+) longest_ms=0 longest_files=0$', record[0])
+    assert timings and int(timings[1]) >= 100, record
 
 
 def startup_mtime_resume(daemon):
@@ -4363,6 +4382,7 @@ def startup_slices_yield_full(daemon):
 
 
 CASES.update({'startup-load-record': startup_load_record,
+              'startup-preopened-record': startup_preopened_record,
               'startup-mtime-resume': startup_mtime_resume,
               'startup-skip-switch': startup_skip_switch,
               'startup-slices-same-pass': lambda daemon: startup_slices(daemon, 0),
@@ -4378,6 +4398,53 @@ CASES.update({'startup-load-record': startup_load_record,
               'startup-keep-full-check': startup_keep_full_check,
               'startup-keep-check-hash': startup_keep_check_hash,
               'startup-slices-yield-full': startup_slices_yield_full})
+def a5_stopped_record(daemon):
+    hash_ = payload_torrent(daemon, 'stopped', {'a': b'A' * 1024})
+    daemon.call('d.stop', hash_)
+    daemon.call('d.close', hash_)
+    restart_clean(daemon, 'method.set_key=event.download.inserted_session,0_delay,"execute.throw=sleep,0.15"')
+    record = startup_records(daemon)
+    assert daemon.call('d.is_active', hash_) == 0
+    assert len(record) == 1 and ' downloads=0 slices=0 ' in record[0], record
+    timings = re.search(r' session_ms=(\d+) longest_ms=0 longest_files=0$', record[0])
+    assert timings and int(timings[1]) >= 100, record
+
+
+def a5_first_walk_bound(daemon):
+    hashes = [payload_torrent(daemon, 'bound-%d' % i, {'f0': bytes([65 + i]) * 1000}) for i in range(3)]
+    restart_clean(daemon, 'method.set_key=event.download.inserted_session,slow_session,"execute.throw=sleep,0.15"',
+                  'method.set_key=event.download.opened,slow,"execute.throw=sleep,1.0"')
+    record = startup_records(daemon)
+    assert len(record) == 1 and all(daemon.call('d.is_active', hash_) == 1 for hash_ in hashes), record
+    timings = re.search(r' session_ms=(\d+) longest_ms=(\d+) longest_files=(\d+)$', record[0])
+    assert timings and 100 <= int(timings[1]) < 1000 and int(timings[2]) >= 1000, record
+
+
+def a5_max_not_last(daemon):
+    file_counts = [1, 3, 5]
+    hashes = [payload_torrent(daemon, 'mx-%d' % i, {'f%d' % j: bytes([65 + j]) * 1000 for j in range(count)})
+              for i, count in enumerate(file_counts)]
+    restart_clean(daemon)
+    text = (daemon.directory / 'native.log').read_text(errors='replace')
+    order = [line.split()[1].upper() for line in text.splitlines() if ' : download : opening :' in line]
+    upper = [h.upper() for h in hashes]
+    order = [h for h in order if h in upper]
+    first = order[0]
+    restart_clean(daemon, 'method.insert=a5.extra,simple,"execute.throw=sleep,0.30"',
+                  'method.set_key=event.download.opened,slow,"execute.throw=sleep,0.05"',
+                  'method.set_key=event.download.opened,extra,"branch=\\"equal=d.hash=,cat=' + first + '\\",a5.extra=,cat=1"')
+    text = (daemon.directory / 'native.log').read_text(errors='replace')
+    order2 = [h for h in (line.split()[1].upper() for line in text.splitlines() if ' : download : opening :' in line) if h in upper]
+    assert len(order2) == len(upper) and set(order2) == set(upper) and order2[-1] != first, (order, order2)
+    record = startup_records(daemon)
+    timings = re.search(r' longest_ms=(\d+) longest_files=(\d+)$', record[0])
+    assert timings and int(timings[1]) >= 300 and int(timings[2]) == file_counts[upper.index(first)], (record, first, order2)
+
+
+CASES.update({'a5-stopped-record': a5_stopped_record, 'a5-first-walk-bound': a5_first_walk_bound,
+              'a5-max-not-last': a5_max_not_last})
+
+
 assert set(CUTS) <= set(CASES), set(CUTS) - set(CASES)
 
 

@@ -7,7 +7,7 @@ They tune the walk that opens and quick-checks session downloads after a restart
 
 | Command | Default | Meaning |
 | --- | --- | --- |
-| `pieces.hash.slice_ms` | `100` | Time budget of one walk over the hashing view, in milliseconds. After the budget the walk stops, with `slice_yield=0` once a download it quick-checked waits for its `hash_done()`, with `1` once it opened a closed download; it continues as `pieces.hash.slice_yield` says. Values are clamped to `0..60000`; `0` walks the whole view at once, as upstream does. |
+| `pieces.hash.slice_ms` | `100` | Time budget of one walk over the hashing view, in milliseconds. After the budget the walk stops, with `slice_yield=0` once a download it quick-checked waits for its `hash_done()`, with `1` once it opened a closed download; it continues as `pieces.hash.slice_yield` says. Values are clamped to `0..60000`; `0` removes the walk budget; with `slice_yield=1` it also processes pending interrupt callbacks between downloads. |
 | `pieces.hash.slice_yield` | `0` | `0`: the last `hash_done()` of the stopped walk starts the next walk in the same scheduler pass, so no RPC is answered during the load. `1`: the next walk runs in the next pass, so RPC is answered between walks, while downloads that were not reached yet still read as closed. |
 | `pieces.hash.skip_unchanged_save` | `1` | After a passing quick check, skip the resume save when `resume_progress_unchanged()` finds the bitfield and each file's completed count as saved and a real mtime for every file. It does not compare the mtimes: the quick check that just passed did. |
 
@@ -41,12 +41,21 @@ No line is written once a shutdown has begun, and later walks write nothing.
 
     startup-load: slice_ms=100 slice_yield=0 skip_unchanged_save=1 downloads=421 slices=120 total_ms=36679 files_opened=15422 files_closed=11326
 
-(lab: 421 downloads, 15,422 files, 4,096 open files at most, every path call delayed by 300 µs)
+(historical lab before the timing fields were added: 421 downloads, 15,422 files, 4,096 open files at most, every path call delayed by 300 µs)
 
 - the switch values are those of the first walk;
 - `downloads` counts the closed downloads the walks opened (a failed open included), `slices` the
   walks that opened at least one;
-- `total_ms` runs from the start of the first walk that opened a download to the record (0 when
-  none was opened);
+- `total_ms` runs from the start of the first recorded walk that opened a download to the record;
+  it is 0 when no such walk was recorded;
 - `files_opened` and `files_closed` are libtorrent's file counters since the process started
-  (`system.files.opened_counter`, `system.files.closed_counter`).
+  (`system.files.opened_counter`, `system.files.closed_counter`);
+- `session_ms` is elapsed monotonic time from the start of session directory enumeration to the
+  first nonempty hashing walk, including session loads completed before that walk and other startup
+  work in between. If no hashing walk is nonempty, it ends at the deferred record instead;
+- `longest_ms` is the longest elapsed monotonic time spent opening one download during those walks,
+  including its open callbacks; `longest_files` is its file count sampled before opening. Both are
+  zero if no closed download open was attempted; failed opens are included.
+
+The `downloads`, `slices` and `total_ms` values are lower bounds when a hashing walk is
+interrupted by a view change before the walk is recorded.

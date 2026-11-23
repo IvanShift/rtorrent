@@ -48,6 +48,7 @@ public:
 
   View*               hashing_view()                    { return m_hashingView; }
   void                set_hashing_view(View* v);
+  void                startup_session_begin();
 
   auto*               log_important()                   { return m_log_important.get(); }
   auto*               log_complete()                    { return m_log_complete.get(); }
@@ -106,10 +107,16 @@ private:
 
   void                startup_record_walk(std::chrono::microseconds begin, int opened, bool finished);
   void                startup_record_write();
+  void                startup_open(Download* download);
 
   torrent::system::SchedulerEntry m_task_hashing_slice;
   torrent::system::SchedulerEntry m_task_startup_record;
   std::chrono::microseconds       m_startup_begin{};
+  std::chrono::steady_clock::time_point m_session_begin{};
+  std::chrono::steady_clock::duration m_session_duration{};
+  std::chrono::steady_clock::duration m_startup_longest{};
+  size_t                          m_startup_longest_files{};
+  bool                            m_session_walk_seen{};
   std::string                     m_startup_settings;
   uint32_t                        m_startup_downloads{};
   uint32_t                        m_startup_slices{};

@@ -503,6 +503,7 @@ main(int argc, char** argv) {
     retrackers_migration_remove_temporaries_startup();
     retrackers_migration_repair_released_startup();
     retrackers_migration_repair_committed_startup();
+    control->core()->startup_session_begin();
     load_session_torrents(session_thread::manager()->path());
     retrackers_migration_recover_startup();
     try { stop_intent::cleanup_startup(session_thread::manager()->path()); }

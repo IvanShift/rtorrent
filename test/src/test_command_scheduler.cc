@@ -21,12 +21,15 @@
 #include "control.h"
 #include "core/download.h"
 #include "core/download_list.h"
+#include "core/incarnation.h"
 #include "core/manager.h"
+#include "core/retrackers_migration_pending.h"
 #include "core/view.h"
 #include "core/view_manager.h"
 #include "globals.h"
 #include "rpc/parse_commands.h"
 #include "session/thread_session.h"
+#include "session/session_manager.h"
 
 CPPUNIT_TEST_SUITE_REGISTRATION(TestSchedulerSimple);
 
@@ -63,6 +66,7 @@ void (*on_hook)(core::Download*);
 int created;
 
 std::string nested_refusal;
+std::string erase_error;
 
 std::chrono::minutes log_advance;
 
@@ -77,6 +81,7 @@ new_download() {
   info.insert_key("pieces", std::string(20, char(0)));
 
   torrent::Object rtorrent = torrent::Object::create_map();
+  rtorrent.insert_key("incarnation", core::fresh_incarnation());
   rtorrent.insert_key("hashing", int64_t{0});
   rtorrent.insert_key("priority", int64_t{2});
   rtorrent.insert_key("state_changed", int64_t{0});
@@ -180,7 +185,8 @@ void
 erase_current(core::Download* download) {
   auto entry = *started->begin_visible();
 
-  control->core()->download_list()->erase_ptr(download);
+  try { control->core()->download_list()->erase_ptr(download); }
+  catch (const std::exception& e) { erase_error = e.what(); throw; }
   started->insert(entry);
   started->set_visible(download);
 }
@@ -260,6 +266,8 @@ TestSchedulerSimple::setUp() {
   char path[] = "/tmp/rtorrent_test_scheduler_XXXXXX";
   CPPUNIT_ASSERT(mkdtemp(path) != nullptr);
   temp_dir = path;
+  session_thread::manager()->set_path(temp_dir);
+  session_thread::thread()->start_thread();
 
   active  = *control->view_manager()->insert("active");
   started = *control->view_manager()->insert("started");
@@ -275,6 +283,8 @@ TestSchedulerSimple::tearDown() {
   control->core()->download_list()->clear();
   control->view_manager()->clear();
 
+  retrackers_migration_flush_erased_owners();
+  session_thread::thread()->stop_thread_wait();
   session::ThreadSession::destroy_thread();
   torrent::cleanup();
   std::filesystem::remove_all(temp_dir);
@@ -284,8 +294,10 @@ void
 TestSchedulerSimple::test_update_refuses_when_resumed_erases_current() {
   add_waiting_downloads(1);
   on_resumed = &erase_current;
-
-  CPPUNIT_ASSERT_EQUAL(std::string(changed_message), refusal("scheduler.simple.update"));
+  erase_error.clear();
+  auto result = refusal("scheduler.simple.update");
+  CPPUNIT_ASSERT_MESSAGE(erase_error, erase_error.empty());
+  CPPUNIT_ASSERT_EQUAL(std::string(changed_message), result);
 }
 
 void
