@@ -30,6 +30,7 @@ class TestCommandEvents : public test_fixture {
   CPPUNIT_TEST(test_shutdown_with_erasing_handlers);
   CPPUNIT_TEST(test_close_directly_open_with_erasing_handler);
   CPPUNIT_TEST(test_quick_shutdown_with_erasing_handlers);
+  CPPUNIT_TEST(test_ui_command_from_closed_event_during_cleanup);
   CPPUNIT_TEST(test_clear_refuses_erasing_handlers);
   CPPUNIT_TEST(test_clear_keeps_downloads_for_handlers);
   CPPUNIT_TEST(test_clear_closes_the_rest_after_failed_close);
@@ -53,6 +54,8 @@ class TestCommandEvents : public test_fixture {
   CPPUNIT_TEST(test_close_clears_stopped_hash_queue);
   CPPUNIT_TEST(test_close_clears_failed_hash_queue);
   CPPUNIT_TEST(test_stop_removes_queued_hash_check);
+  CPPUNIT_TEST(test_load_resume_progress);
+  CPPUNIT_TEST(test_session_load_resume_progress);
 
   CPPUNIT_TEST_SUITE_END();
 
@@ -84,6 +87,7 @@ public:
   void test_shutdown_with_erasing_handlers();
   void test_close_directly_open_with_erasing_handler();
   void test_quick_shutdown_with_erasing_handlers();
+  void test_ui_command_from_closed_event_during_cleanup();
   void test_clear_refuses_erasing_handlers();
   void test_clear_keeps_downloads_for_handlers();
   void test_clear_closes_the_rest_after_failed_close();
@@ -106,4 +110,6 @@ public:
   void test_close_clears_stopped_hash_queue();
   void test_close_clears_failed_hash_queue();
   void test_stop_removes_queued_hash_check();
+  void test_load_resume_progress();
+  void test_session_load_resume_progress();
 };

@@ -42,6 +42,8 @@ public:
   void                set_retrackers_rollback_hash(const std::string& hash) { m_retrackersRollbackHash = hash; }
   bool                retrackers_rollback_succeeded() const { return m_retrackersRollbackSucceeded; }
 
+  void                set_edited(bool v)    { m_edited = v; }
+
   bool                get_start() const     { return m_start; }
   void                set_start(bool v)     { m_start = v; }
 
@@ -74,6 +76,7 @@ private:
 
   std::string         m_uri;
   bool                m_session{};
+  bool                m_edited{};
   std::string         m_retrackersRollbackHash;
   std::string         m_retrackersRawSha256;
   bool                m_retrackersRollbackSucceeded{};
