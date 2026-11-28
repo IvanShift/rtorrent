@@ -1602,6 +1602,9 @@ torrent::Object rr_migration_apply(core::Download* candidate,
       candidate->bencode()->insert_key("libtorrent_resume", resume);
       if (source_sidecar.has_key_value("complete"))
         candidate->bencode()->get_key("rtorrent").insert_key("complete", source_sidecar.get_key_value("complete"));
+    } else {
+      rr_log_refusal("RR apply resume not inherited: " + hash +
+                     ": candidate directory differs from the captured source; its start hashes the data");
     }
   }
   if (!core::RetrackersMigrationCreation::mark_applied(candidate))

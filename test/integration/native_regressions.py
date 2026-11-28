@@ -163,9 +163,8 @@ class Daemon:
             time.sleep(.1)
         raise AssertionError('timeout: ' + description + '; last error: ' + last_error)
 
-    def fixture(self, name, start=True):
-        info = {'length': 8, 'name': name, 'piece length': 16384,
-                'pieces': hashlib.sha1(b'xxxxxxxx').digest()}
+    def fixture(self, name, start=True, multi=False):
+        info = fixture_info(name, multi)
         raw = encode({'info': info})
         hash_ = hashlib.sha1(encode(info)).hexdigest().upper()
         (self.directory / (name + '.torrent')).write_bytes(raw)
@@ -492,6 +491,41 @@ def metadata_restart(daemon):
         if not declared:
             assert daemon.call('d.is_active', hash_) == 0
             assert not (daemon.directory / 'dl' / name).exists()
+
+
+def metadata_marker_refusal(daemon):
+    # download_add() refuses external metadata that carries the internal
+    # meta-download marker (libtorrent c13286492), whatever its value. The
+    # placeholder of a magnet whose finished metadata is refused stays,
+    # stopped, with the reason.
+    compile_peer(daemon)
+    for marker in (0, 1):
+        name, port = 'metadata-marker-%d' % marker, str(45574 + marker)
+        info = {'length': 8, 'meta_download': marker, 'name': name, 'piece length': 16384,
+                'pieces': hashlib.sha1(b'xxxxxxxx').digest()}
+        hash_ = hashlib.sha1(encode(info)).hexdigest().upper()
+        (daemon.directory / (name + '.info')).write_bytes(encode(info))
+        daemon.call('load.start', '', 'magnet:?xt=urn:btih:' + hash_)
+        daemon.wait(lambda: daemon.call('d.is_meta', hash_) == 1, 'metadata placeholder')
+        docker('exec', '-d', daemon.name, '/data/metadata-peer', '/data/' + name + '.info',
+               port, '/data/' + name + '.ready')
+        daemon.wait(lambda: (daemon.directory / (name + '.ready')).exists(), 'local metadata peer')
+        daemon.call('add_peer', hash_, '127.0.0.1:' + port)
+        reason = 'Metadata replacement held: Metadata carries the internal meta-download marker.'
+        logged = (daemon.directory / 'native.log').read_text().count(reason)
+        daemon.wait(lambda: daemon.call('d.message', hash_) == reason, 'visible marker refusal')
+        assert daemon.call('d.is_meta', hash_) == 1 and daemon.call('d.state', hash_) == 0
+        assert (daemon.directory / 'native.log').read_text().count(reason) > logged
+        daemon.call('session.save')
+        daemon.stop()
+        daemon.start()
+        assert daemon.call('d.is_meta', hash_) == 1, 'held placeholder lost after restart'
+        assert daemon.call('d.state', hash_) == 0
+        daemon.call('d.start', hash_)
+        daemon.wait(lambda: daemon.call('d.message', hash_) == reason and daemon.call('d.state', hash_) == 0,
+                    'marker refusal visible again on a restarted retry')
+        daemon.call('d.erase', hash_)
+        assert daemon.call('d.multicall2', '', 'main', 'd.hash=') == []
 
 
 def stale_counter(daemon):
@@ -1446,20 +1480,25 @@ def late_save_schedule(daemon):
     blocker.rmdir()
 
 
-def fixture_info(name):
-    # The info dictionary Daemon.fixture() loads under this name.
-    return {'length': 8, 'name': name, 'piece length': 16384,
-            'pieces': hashlib.sha1(b'xxxxxxxx').digest()}
+def fixture_info(name, multi=False):
+    # The info dictionary Daemon.fixture() loads under this name; a multi-file
+    # one keeps the same eight bytes in NAME/a under the root NAME.
+    info = {'name': name, 'piece length': 16384, 'pieces': hashlib.sha1(b'xxxxxxxx').digest()}
+    return dict(info, files=[{'length': 8, 'path': ['a']}]) if multi else dict(info, length=8)
 
 
-def same_hash_job(daemon, name, paused=False, worker=True, user='txuser', prior=False, crash=False):
+def same_hash_job(daemon, name, paused=False, worker=True, user='txuser', prior=False, crash=False, multi=False,
+                  carried=False):
     # A queued same-hash job as the retrackers plugin starts it, optionally
     # with a live native-owned worker (the fake php85 sleeping in update.php),
     # after an earlier completed job of the same torrent (prior), or with a
-    # test cut ending the daemon inside the capture (crash).
+    # test cut ending the daemon inside the capture (crash). A carried candidate
+    # brings its own resume progress, which its plain load drops.
     digest = dispatcher_actor(daemon, user) if worker else '0' * 64
-    (daemon.directory / 'dl' / name).write_bytes(b'xxxxxxxx')  # Complete data: a seeding original.
-    hash_ = daemon.fixture(name)
+    payload = daemon.directory / 'dl' / name / 'a' if multi else daemon.directory / 'dl' / name
+    payload.parent.mkdir(exist_ok=True)
+    payload.write_bytes(b'xxxxxxxx')  # Complete data: a seeding original.
+    hash_ = daemon.fixture(name, multi=multi)
     daemon.wait(lambda: daemon.call('d.complete', hash_) == 1 and daemon.call('d.is_hash_checked', hash_) == 1,
                 'source hash check complete')
     if paused:
@@ -1483,13 +1522,15 @@ def same_hash_job(daemon, name, paused=False, worker=True, user='txuser', prior=
                          str(daemon.call('d.state', hash_)))
     tx, incarnation = marker.rsplit(':', 1)[1], daemon.call('d.incarnation', hash_)
     queue = daemon.call('d.custom', hash_, 'retrackers-queued')
+    directory = daemon.call('d.directory_base', hash_)
     pid = None
     if worker:
         assert daemon.call('system.retrackers.worker_start', '', hash_, tx, incarnation, user) == 'spawned'
         pid = worker_pid(daemon, marker)
     # The candidate differs only outside the info dictionary, as a retracker
     # insertion does; capture binds its exact bytes.
-    raw = encode({'announce': 'http://retracker.invalid/announce', 'info': fixture_info(name)})
+    raw = encode({'announce': 'http://retracker.invalid/announce', 'info': fixture_info(name, multi),
+                  **({'libtorrent_resume': {'bitfield': 0}} if carried else {})})
     (daemon.directory / ('candidate-' + name + '.torrent')).write_bytes(raw)
     capture = lambda: daemon.call('d.retrackers.capture_erase', hash_, local, marker, hash_, tx,
                                   hashlib.sha256(raw).hexdigest())
@@ -1504,7 +1545,7 @@ def same_hash_job(daemon, name, paused=False, worker=True, user='txuser', prior=
         capture()
         assert hash_ not in [r[0] for r in daemon.call('d.multicall2', '', 'main', 'd.hash=')]
     return {'hash': hash_, 'local': local, 'tx': tx, 'incarnation': incarnation, 'pid': pid,
-            'name': name, 'paused': paused, 'queue': queue}
+            'name': name, 'paused': paused, 'queue': queue, 'directory': directory, 'payload': payload}
 
 
 def worker_pid(daemon, marker):
@@ -1532,16 +1573,21 @@ def same_hash_again(daemon, job, user):
     return dict(job, local=local, tx=tx, incarnation=incarnation, pid=pid)
 
 
-def load_candidate(daemon, job):
-    # The worker's candidate load: stopped, carrying the source's custom values
-    # (its Q among them), applied and marked ready inside its creation scope,
-    # the only place a same-hash candidate's markers change.
+def load_candidate(daemon, job, root=None):
+    # The worker's candidate load (its J11 form, d.directory_base.set):
+    # stopped, at ROOT (the source's root unless given) when apply compares it
+    # with the captured one, then at the source's root as the worker's scalar
+    # commands set it, carrying the source's custom values (its Q among them),
+    # applied and marked ready inside its creation scope, the only place a
+    # same-hash candidate's markers change.
     hash_, tx = job['hash'], job['tx']
     daemon.call('load.normal', '', '/data/candidate-' + job['name'] + '.torrent',
+                'd.directory_base.set=' + (root or job['directory']),
                 'd.custom.set=retrackers-recovery,v2:candidate-claim:' + tx,
                 'd.custom.set=retrackers-queued,' + job['queue'],
                 'd.custom1.set=label-' + job['name'],
                 'd.retrackers.apply=' + hash_ + ',' + job['local'] + ',' + tx,
+                'd.directory_base.set=' + job['directory'],
                 'd.custom.set=retrackers-recovery,v2:candidate-ready:' + tx,
                 'd.custom.set=retrackers-recovery-ack,v2:candidate-ready:' + tx)
     daemon.wait(lambda: daemon.call('d.hash', hash_) == hash_, 'candidate load')
@@ -2001,10 +2047,11 @@ def zero_infohash_refusal(daemon):
                 'magnet:?xt=urn:btih:' + '%00' * 20,
                 'magnet:?xt=urn:btih:' + '%30' * 40]:
         refuse('load.verbose', uri, 'Info hash is zero.')
-    # A raw/session metadata envelope has the same identity without a magnet URI.
+    # Only the session API admits the metadata marker (libtorrent c13286492):
+    # an external envelope is refused for it, a session one for its zero hash.
     raw = encode({'info': {'meta_download': 1, 'name': 'zero.meta', 'pieces': b'\0' * 20}})
     (daemon.directory / 'zero-envelope.torrent').write_bytes(raw)
-    refuse('load.verbose', '/data/zero-envelope.torrent', 'Info hash is zero.')
+    refuse('load.verbose', '/data/zero-envelope.torrent', 'External torrent has an internal meta-download marker.')
     for index, malformed in enumerate((b'i7e', b'le')):
         path = daemon.directory / ('malformed-root-' + str(index) + '.torrent')
         path.write_bytes(malformed)
@@ -2014,6 +2061,15 @@ def zero_infohash_refusal(daemon):
     valid = '11' * 20
     daemon.call('load.normal', '', 'magnet:?xt=urn:btih:' + valid + '&xt=urn:btmh:1220' + 'ab' * 32)
     daemon.wait(lambda: daemon.call('d.hash', valid.upper()) == valid.upper(), 'valid hybrid magnet after refusal')
+    zero = '0' * 40
+    (daemon.session / (zero + '.torrent')).write_bytes(
+        encode({'info': {'meta_download': 1, 'name': zero + '.meta', 'pieces': b'\0' * 20}}))
+    daemon.stop()
+    log.rename(daemon.directory / 'native-before-restart.log')
+    daemon.start()
+    daemon.wait(lambda: log.exists() and 'could not create download : Info hash is zero.' in log.read_text(),
+                'visible session envelope refusal')
+    assert sorted(daemon.call('d.multicall2', '', 'main', 'd.hash=')) == sorted([[control], [valid.upper()]])
 
 
 def erasedata_tuple(daemon, h, nonce='a' * 32, user='eraseuser'):
@@ -3162,18 +3218,29 @@ def samehash_prepared_prior(daemon, foreign=False):
 
 
 
+def full_hash_passes(daemon, h):
+    # libtorrent logs each full hash pass with try_quick:0.
+    lines = (daemon.directory / 'native.log').read_text().splitlines()
+    return len([line for line in lines if h in line and 'try_quick:0.' in line])
+
+
 def samehash_resume(daemon):
-    # ACC4-SCALE-01 / ACC4-OWN-P4c: libtorrent logs each full hash pass.
-    # Copying the captured resume proof must keep both active and paused
-    # replacements on its normal quick-check path (sizes/mtimes still apply).
-    for paused in (False, True):
-        job = same_hash_job(daemon, 'resume-paused-' + str(int(paused)), paused=paused, worker=False)
+    # ACC4-SCALE-01 / ACC4-OWN-P4c: copying the captured resume proof must
+    # keep active, paused and multi-file replacements on its normal
+    # quick-check path (sizes/mtimes still apply).
+    # A candidate carrying its own resume loses it to the plain load; apply
+    # restores the captured one, so no line says the progress was dropped.
+    for paused, multi, carried in ((False, False, False), (True, False, False), (False, True, False),
+                                   (False, False, True)):
+        job = same_hash_job(daemon, 'resume-paused-%d-%d-%d' % (paused, multi, carried), paused=paused,
+                            worker=False, multi=multi, carried=carried)
         h = job['hash']
-        log = daemon.directory / 'native.log'
-        passes = lambda: len([line for line in log.read_text().splitlines() if h in line and 'try_quick:0.' in line])
-        initial = passes()
+        initial = full_hash_passes(daemon, h)
         assert initial == 1, ('initial full hash passes', initial)
         candidate = load_candidate(daemon, job)
+        log = (daemon.directory / 'native.log').read_text()
+        assert 'RR apply resume not inherited: ' + h not in log, log[-2000:]
+        assert 'Resume progress not trusted: ' + h not in log, log[-2000:]
         assert daemon.call('d.retrackers.commit', h, h, job['local'], job['tx']) == 'committed'
         assert daemon.call('d.retrackers.release_committed', h, job['tx'], candidate) == 'released'
         if paused:
@@ -3181,8 +3248,24 @@ def samehash_resume(daemon):
             daemon.call('d.start', h)
         daemon.wait(lambda: daemon.call('d.is_active', h) == 1 and daemon.call('d.is_hash_checked', h) == 1,
                     'samehash replacement resumed')
-        assert passes() == initial, 'samehash replacement hashed payload twice'
-        assert (daemon.directory / 'dl' / job['name']).read_bytes() == b'xxxxxxxx'
+        assert full_hash_passes(daemon, h) == initial, 'samehash replacement hashed payload twice'
+        assert job['payload'].read_bytes() == b'xxxxxxxx'
+
+
+def samehash_resume_elsewhere(daemon):
+    # A candidate at another root when apply runs inherits no captured
+    # progress: apply says so, and the start hashes the data at the source's
+    # root that a later creation command restored.
+    job = same_hash_job(daemon, 'resume-elsewhere', worker=False)
+    h = job['hash']
+    candidate = load_candidate(daemon, job, root='/data/dl/elsewhere')
+    log = (daemon.directory / 'native.log').read_text()
+    assert 'RR apply resume not inherited: ' + h + ': ' in log, log[-2000:]
+    assert daemon.call('d.retrackers.commit', h, h, job['local'], job['tx']) == 'committed'
+    assert daemon.call('d.retrackers.release_committed', h, job['tx'], candidate) == 'released'
+    daemon.wait(lambda: daemon.call('d.complete', h) == 1 and daemon.call('d.is_active', h) == 1,
+                'replacement hashed and resumed')
+    assert full_hash_passes(daemon, h) == 2, 'the replacement kept progress it was not given'
 
 
 def pause_kept(daemon):
@@ -3719,8 +3802,9 @@ def session_mode_chmod_refused(daemon):
     # run below starts with a writer that has not reported yet: asynchronous
     # saves, the durable save of an erasedata prepare, a claimed download's
     # late save, and the startup rollback of a captured same-hash job, which
-    # writes through rr_session_write_file(). Seccomp refuses only the 0640
-    # the umask asks for, so erasedata's own fchmod to 0600 still works.
+    # writes through rr_session_write_file(). Seccomp refuses only the modes
+    # the umask asks for (0640, and 0440 for the lock in the last run), so
+    # erasedata's own fchmod to 0600 still works.
     rules = [{'names': ['fchmod'], 'action': 'SCMP_ACT_ERRNO', 'errnoRet': 1,
               'args': [{'index': 1, 'value': 0o640, 'op': 'SCMP_CMP_EQ'}]},
              {'names': ['fchmodat'], 'action': 'SCMP_ACT_ERRNO', 'errnoRet': 1,
@@ -3739,7 +3823,7 @@ def session_mode_chmod_refused(daemon):
         time.sleep(.5)
         lines = reported()
         assert len(lines) == 1 and lines[0].endswith(
-            ' could not be set, files stay owner-only; later failures are not logged: '
+            ' 0640 could not be set, files stay owner-only; later failures are not logged: '
             'fchmod: Operation not permitted : /data/.session/' + hash_ + '.torrent'), lines
 
     # Run 1: asynchronous saves, the first from a new download's full save.
@@ -3787,17 +3871,28 @@ def session_mode_chmod_refused(daemon):
     leftovers = sorted(path.name for path in daemon.session.iterdir() if '.new' in path.name or '.tmp.' in path.name)
     assert not leftovers, 'unfinished session writes: ' + repr(leftovers)
     assert not [line for line in log.read_text().splitlines() if 'Storage errors' in line]
+    # Run 5: such a file system also refuses the lock's 0440. The daemon still
+    # starts, the lock stays owner-only and is the run's one report.
+    rules += [{**rule, 'args': [{**rule['args'][0], 'value': 0o440}]} for rule in rules[:2]]
+    profile.write_text(json.dumps({'defaultAction': 'SCMP_ACT_ALLOW', 'syscalls': rules}))
     daemon.stop()
     daemon.start()
+    daemon.wait(lambda: reported(), 'session lock mode report', timeout=10)
+    assert len(reported()) == 1 and reported()[0].endswith(
+        ' 0440 could not be set, files stay owner-only; later failures are not logged: '
+        'fchmod: Operation not permitted : /data/.session/rtorrent.lock'), reported()
+    lock = daemon.session / 'rtorrent.lock'
+    assert file_modes([lock]) == {lock.name: '0o600'}, file_modes([lock])
     lost = {hash_: daemon.call('d.custom1', hash_) for hash_, label in labels.items()
             if daemon.call('d.custom1', hash_) != label}
     assert not lost, 'labels lost after restart: ' + repr(lost)
 
 
 def resume_failure_torrent(daemon, name):
-    # ruTorrent's fastResume() shape: every chunk done and the raw file mtimes,
-    # while path.utf-8 makes the daemon open another name. libtorrent then
-    # clears that file's create flag and the start fails "Could not open file".
+    # ruTorrent's fastResume() shape, loaded _edited as ruTorrent trusts it:
+    # every chunk done and the raw file mtimes, while path.utf-8 makes the
+    # daemon open another name. libtorrent then clears that file's create flag
+    # and the start fails "Could not open file".
     one, two = b'a' * 600, b'b' * 400
     root = daemon.directory / 'dl' / name
     (root / 'sub').mkdir(parents=True)
@@ -3808,7 +3903,7 @@ def resume_failure_torrent(daemon, name):
                       {'length': 400, 'path': ['sub', 'two.data']}]}
     files = [{'priority': 2, 'mtime': int((root / path).stat().st_mtime)} for path in ('one.data', 'sub/two.data')]
     h = hashlib.sha1(encode(info)).hexdigest().upper()
-    daemon.call('load.raw_start', '', xmlrpc.client.Binary(encode(
+    daemon.call('load.raw_start_edited', '', xmlrpc.client.Binary(encode(
         {'info': info, 'libtorrent_resume': {'bitfield': 1, 'files': files}})))
     daemon.wait(lambda: daemon.call('d.hash', h) == h and daemon.call('d.is_hash_checked', h) == 1 and
                 daemon.call('d.hashing', h) == 0, 'fast-resumed ' + name)
@@ -3943,6 +4038,7 @@ CASES = {'erasedata-finished-deferred': lambda d: erasedata_finished_deferred(d,
          'zero-infohash-refusal': zero_infohash_refusal, 'stop-cat': stop_cat, 'claim-restart': claim_restart,
          'claim-finish': claim_finish, 'owner-finalize': owner_finalize,
          'metadata-start': metadata_start, 'metadata-restart': metadata_restart,
+         'metadata-marker-refusal': metadata_marker_refusal,
          'stale-counter': stale_counter,
          'unsafe-async-path': unsafe_async_path, 'erase-guard-preflight': erase_guard_preflight,
          # One verified session directory per pass (session_path.h).
@@ -3988,6 +4084,7 @@ CASES.update({'rename-publication': rename_fallback, 'rename-einval': rename_fal
               'capture-stop-committed': lambda daemon: capture_phase(daemon, 'committed', stop=True),
               'retry-cleared-dequeue': retry_cleared_dequeue,
               'pause-kept': pause_kept, 'samehash-resume': samehash_resume,
+              'samehash-resume-elsewhere': samehash_resume_elsewhere,
               'immediate-shutdown': immediate_shutdown,
               'move-no-adopter': move_no_adopter,
               'move-sync-failure': move_sync_failure,
@@ -4037,9 +4134,10 @@ CASES.update({'resume-reentry-resume': lambda daemon: resume_failure_hook_reentr
 
 # Fork start-up hashing (doc/manual/startup-hashing.md): time-budgeted walks, the resume save
 # a quick check skips, the startup-load record and libtorrent keeping a quick check's files open.
-def payload_torrent(daemon, name, contents, bitfield=None, mtimes=None, announce=None):
-    # Real payload with fastResume-shaped resume data, so the load passes a quick check: by default
-    # the bitfield counts every piece. A path in mtimes was written by the caller, inside the container.
+def payload_torrent(daemon, name, contents, bitfield=None, mtimes=None, announce=None, edited=True):
+    # Real payload with fastResume-shaped resume data, loaded _edited as ruTorrent trusts it (or plain,
+    # which drops the progress), so the edited load passes a quick check: by default the bitfield counts every piece. A path in mtimes was
+    # written by the caller, inside the container.
     root = daemon.directory / 'dl' / name
     paths = list(contents)
     mtimes = dict(mtimes or {})
@@ -4055,11 +4153,98 @@ def payload_torrent(daemon, name, contents, bitfield=None, mtimes=None, announce
     files = [{'priority': 1, 'mtime': mtimes[path]} for path in paths]
     bitfield = len(info['pieces']) // 20 if bitfield is None else bitfield
     hash_ = hashlib.sha1(encode(info)).hexdigest().upper()
-    daemon.call('load.raw_start', '', xmlrpc.client.Binary(encode(
+    daemon.call('load.raw_start_edited' if edited else 'load.raw_start', '', xmlrpc.client.Binary(encode(
         {'info': info, 'libtorrent_resume': {'bitfield': bitfield, 'files': files}, **({'announce': announce} if announce else {})})))
     daemon.wait(lambda: daemon.call('d.hash', hash_) == hash_ and daemon.call('d.is_active', hash_) == 1,
                 'started ' + name)
     return hash_
+
+
+def plain_load_progress_visible(daemon):
+    # 0.16.29 drops the resume bitfield of a plain load.* (28f31eab): native
+    # names the download whose start therefore hashes its data; an _edited
+    # load keeps its progress and stays quiet.
+    plain = payload_torrent(daemon, 'plain-progress', {'a': b'xxxxxxxx'}, edited=False)
+    edited = payload_torrent(daemon, 'edited-progress', {'a': b'yyyyyyyy'})
+    info = {'name': 'plain-bare', 'piece length': 16384, 'length': 8,
+            'pieces': hashlib.sha1(b'zzzzzzzz').digest()}
+    bare = hashlib.sha1(encode(info)).hexdigest().upper()
+    daemon.call('load.raw', '', xmlrpc.client.Binary(encode({'info': info})))
+    daemon.wait(lambda: daemon.call('d.hash', bare) == bare, 'loaded plain-bare')
+    log = (daemon.directory / 'native.log').read_text()
+    assert 'Resume progress not trusted: ' + plain + ': ' in log, log[-2000:]
+    assert 'Resume progress not trusted: ' + edited not in log, log[-2000:]
+    assert 'Resume progress not trusted: ' + bare not in log, log[-2000:]
+    # Session loads keep their own progress: the restarted daemon reports none.
+    daemon.call('session.save')
+    daemon.stop()
+    daemon.start()
+    daemon.wait(lambda: daemon.call('d.is_active', plain) == 1, 'plain-progress restored')
+    assert 'Resume progress not trusted: ' not in (daemon.directory / 'native.log').read_text()
+
+
+CASES.update({'plain-load-progress-visible': plain_load_progress_visible})
+
+
+def inserted_new_failure_keeps_download(daemon):
+    # A throwing inserted_new handler (its key sorts before the old ~_save_full)
+    # and a throwing creation command each leave a new download that survives a
+    # normal restart, the latter stopped; both failures reach the errors log.
+    daemon.call('method.set_key', '', 'event.download.inserted_new', 'j9_throw', 't.url=')
+    hook = daemon.fixture('hook-failure')
+    info = fixture_info('command-failure')
+    command = hashlib.sha1(encode(info)).hexdigest().upper()
+    (daemon.directory / 'command-failure.torrent').write_bytes(encode({'info': info}))
+    daemon.call('load.start', '', '/data/command-failure.torrent', 'd.j9_no_such_command=')
+    daemon.wait(lambda: daemon.call('d.hash', command) == command, 'load command-failure')
+    assert 'Command on torrent creation failed' in daemon.call('d.message', command)
+    docker('kill', '--signal', 'SIGINT', daemon.name)
+    daemon.wait(lambda: docker('inspect', '-f', '{{.State.Running}}', daemon.name).stdout.strip() == 'false',
+                'normal shutdown')
+    assert docker('inspect', '-f', '{{.State.ExitCode}}', daemon.name).stdout.strip() == '0'
+    docker('rm', daemon.name)
+    log = (daemon.directory / 'native.log').read_text()  # The restart reopens the log.
+    assert 'Download event action failed: ' + hook + ': Target of wrong type' in log, log[-2000:]
+    assert any(command in line for line in log.splitlines() if 'Command on torrent creation failed: ' in line), \
+        log[-2000:]
+    with open(daemon.directory / 'test.rc', 'a') as rc:
+        rc.write('log.add_output="session_events","native"\n')
+    daemon.start()
+    daemon.wait(lambda: startup_records(daemon), 'startup-load record')
+    listed = daemon.call('download_list', '')
+    for hash_ in (hook, command):
+        assert hash_ in listed, (hash_, sorted(p.name for p in daemon.session.iterdir()))
+    assert daemon.call('d.state', command) == 0, 'a download whose creation failed restarted started'
+    # A session load does not request a full save of what it just loaded.
+    saves = [line for line in (daemon.directory / 'native.log').read_text().splitlines()
+             if 'requesting save : ' in line and hook in line]
+    assert not saves, saves
+
+
+def inserted_new_save_follows_handlers(daemon):
+    # The session save runs after every inserted_new handler: a value one sets
+    # survives a crash right after the load. A download a handler erases is
+    # not saved back into the session.
+    daemon.call('method.set_key', '', 'event.download.inserted_new', 'j9_custom', 'd.custom.set=j9,kept')
+    kept = daemon.fixture('handler-custom')
+    daemon.call('method.set_key', '', 'event.download.inserted_new', 'j9_custom')
+    daemon.call('method.set_key', '', 'event.download.inserted_new', 'j9_erase', 'd.erase=')
+    info = fixture_info('handler-erased')
+    erased = hashlib.sha1(encode(info)).hexdigest().upper()
+    (daemon.directory / 'handler-erased.torrent').write_bytes(encode({'info': info}))
+    daemon.call('load.start', '', '/data/handler-erased.torrent')
+    daemon.wait(lambda: erased not in daemon.call('download_list', ''), 'handler erased its download')
+    daemon.call('method.set_key', '', 'event.download.inserted_new', 'j9_erase')
+    daemon.stop(kill=True)
+    daemon.start()
+    listed = daemon.call('download_list', '')
+    assert kept in listed and daemon.call('d.custom', kept, 'j9') == 'kept', 'handler value lost on crash'
+    assert erased not in listed, 'an erased download came back from the session'
+    assert not list(daemon.session.glob(erased + '.torrent*')), sorted(p.name for p in daemon.session.iterdir())
+
+
+CASES.update({'inserted-new-failure-keeps-download': inserted_new_failure_keeps_download,
+              'inserted-new-save-follows-handlers': inserted_new_save_follows_handlers})
 
 
 def startup_records(daemon):

@@ -251,6 +251,12 @@ Manager::try_create_download(const std::string& uri, int flags, const command_li
 
 std::unique_ptr<DownloadFactory>
 Manager::prepare_download_from_meta_download(std::unique_ptr<torrent::Object> bencode, const std::string& metafile) {
+  // The factory's download_add() refuses external metadata carrying the internal
+  // marker (libtorrent c13286492) only after the placeholder is erased; refuse
+  // it here, while process_meta_download() can still hold the placeholder.
+  if (bencode->get_key("info").has_key("meta_download"))
+    throw torrent::input_error("Metadata carries the internal meta-download marker.");
+
   auto f = std::make_unique<DownloadFactory>(this);
 
   f->variables()["tied_to_file"] = (int64_t)true;

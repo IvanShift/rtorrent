@@ -92,13 +92,9 @@ Lockfile::try_lock(mode_t file_mode) {
   if (fd == -1)
     return false;
 
-  if (file_mode != 0 && ::fchmod(fd, file_mode) == -1) {
-    int error = errno;
-    ::close(fd);
-    ::unlink(m_path.c_str());
-    errno = error;
-    return false;
-  }
+  // Native: a file system that refuses the mode keeps the owner-only lock, as
+  // DownloadStorer keeps session files; SessionManager::start() reports it.
+  m_mode_error = file_mode != 0 && ::fchmod(fd, file_mode) == -1 ? errno : 0;
 
   char buf[256];
   int pos = ::gethostname(buf, 255);

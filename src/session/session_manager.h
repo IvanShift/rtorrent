@@ -74,7 +74,7 @@ public:
   void                drain_download_saves(core::Download* download);
 
   // Main or session thread only.
-  void                report_file_mode_error(const std::string& path, int error);
+  void                report_file_mode_error(const std::string& path, int error, mode_t base = 0666);
 
 protected:
   friend class ::Control;

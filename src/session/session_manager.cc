@@ -266,6 +266,9 @@ SessionManager::start() {
     }
 
     LT_LOG("locked session directory: %s", m_path.c_str());
+
+    if (m_lockfile->mode_error() != 0)
+      report_file_mode_error(m_lockfile->path(), m_lockfile->mode_error(), 0444);
   }
 }
 
@@ -523,14 +526,15 @@ SessionManager::report_storage_error_unsafe(const std::string& what) {
 // A file system that refuses the configured mode leaves session files
 // owner-only, which is stricter than any accepted mode. The save completes;
 // only the first such failure of a run is logged, since the rest would
-// repeat it for every file.
+// repeat it for every file. The lock, whose mode starts from `base` 0444,
+// stays owner-only the same way and is the first file of a run.
 void
-SessionManager::report_file_mode_error(const std::string& path, int error) {
+SessionManager::report_file_mode_error(const std::string& path, int error, mode_t base) {
   if (m_file_mode_error_reported.exchange(true))
     return;
 
   lt_log_print(torrent::LOG_ERRORS, "Session file mode %04o could not be set, files stay owner-only; later failures are not logged: fchmod: %s : %s",
-               static_cast<unsigned int>(file_mode()), std::strerror(error), path.c_str());
+               static_cast<unsigned int>(file_mode(base)), std::strerror(error), path.c_str());
 }
 
 // The one policy for a finished save, on the session thread and in shutdown

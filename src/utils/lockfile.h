@@ -24,6 +24,9 @@ public:
   bool                try_lock(mode_t file_mode = 0);
   bool                unlock();
 
+  // The errno of the mode the last created lock could not get, or 0.
+  int                 mode_error() const                { return m_mode_error; }
+
   const std::string&  path() const                      { return m_path; }
   void                set_path(const std::string& path) { m_path = path; }
 
@@ -33,6 +36,7 @@ public:
 private:
   std::string         m_path;
   bool                m_locked{};
+  int                 m_mode_error{};
 };
 
 }

@@ -3,11 +3,7 @@
 #include <torrent/exceptions.h>
 #include <torrent/object.h>
 #include <torrent/data/file_list_iterator.h>
-
-// Get better logging...
-#include "globals.h"
-#include "control.h"
-#include "core/manager.h"
+#include <torrent/utils/log.h>
 
 #include "command.h"
 #include "command_map.h"
@@ -86,7 +82,7 @@ CommandMap::call_catch(const key_type& key, const target_type& target, const map
   try {
     return call_command(key, args, target);
   } catch (torrent::input_error& e) {
-    control->core()->push_log((err + std::string(e.what())).c_str());
+    lt_log_print(torrent::LOG_ERRORS, "%s%s", err, e.what());
     return torrent::Object();
   }
 }

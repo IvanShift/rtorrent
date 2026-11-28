@@ -34,6 +34,7 @@
 #include "core/manager.h"
 #include "core/session_path.h"
 #include "rpc/parse_commands.h"
+#include "session/session_manager.h"
 
 namespace core {
 
@@ -309,6 +310,9 @@ DownloadFactory::receive_success() {
   torrent::Object* rtorrent = &root->insert_preserve_copy("rtorrent", torrent::Object::create_map()).first->second;
   torrent::Object& resumeObject = root->insert_preserve_copy("libtorrent_resume", torrent::Object::create_map()).first->second;
 
+  // A plain load.* drops resume progress (28f31eab); retrackers apply may
+  // restore it, so only a start that still has none is reported below.
+  const bool untrusted_progress = !m_session && !m_edited && resumeObject.has_key("bitfield");
   if (!m_session && !m_edited)
     torrent::resume_clear_progress(*download->download(), resumeObject);
 
@@ -540,6 +544,11 @@ DownloadFactory::receive_success() {
     if (lifetime.expired())
       throw torrent::input_error("The newly created download was removed.");
 
+    if (untrusted_progress && !(download->bencode()->has_key_map("libtorrent_resume") &&
+                                download->bencode()->get_key("libtorrent_resume").has_key("bitfield")))
+      lt_log_print(torrent::LOG_ERRORS, "Resume progress not trusted: %s: plain load without a load.*edited command; the start hashes the data",
+                   rr_hash.c_str());
+
     if (!m_session)
        rpc::call_command("d.state.set", (int64_t)m_start, rpc::make_target(download));
 
@@ -569,13 +578,21 @@ DownloadFactory::receive_success() {
       stop_intent::ScopedSuppress suppress;
       // v1 candidate acknowledgement is owned by the ordinary inserted_new hook.
       if (rr_target_source.empty() ||
-          (!m_session && !retrackers_migration_candidate_digest(rr_target_source).empty()))
+          (!m_session && !retrackers_migration_candidate_digest(rr_target_source).empty())) {
+        const std::string event_error = "Download event action failed: " + rr_hash + ": ";
         rpc::commands.call_catch(m_session ? "event.download.inserted_session" : "event.download.inserted_new",
-                                 rpc::make_target(download), torrent::Object(), "Download event action failed: ");
+                                 rpc::make_target(download), torrent::Object(), event_error.c_str());
+
+        // Saved after every inserted_new handler, so the values they set reach
+        // the session (1279bd9f), and saved even when one of them throws.
+        if (!m_session && !lifetime.expired())
+          session_thread::manager()->save_full_download(download);
+      }
     }
 
   } catch (torrent::input_error& e) {
     std::string msg = "Command on torrent creation failed: " + std::string(e.what());
+    lt_log_print(torrent::LOG_ERRORS, "%s: %s", msg.c_str(), rr_hash.c_str());
 
     if (m_printLog)
       m_manager->push_log_std(msg);
@@ -597,6 +614,12 @@ DownloadFactory::receive_success() {
       } else {
         download->set_hash_failed(true);
         download->set_message(msg);
+
+        // Kept stopped: a restart must not start it without its failed commands.
+        if (!m_session) {
+          download->bencode()->get_key("rtorrent").insert_key("state", int64_t(0));
+          session_thread::manager()->save_full_download(download);
+        }
       }
     }
   }
