@@ -525,7 +525,8 @@ TestCommandEvents::tearDown() {
   // Retire the erased owners now rather than from a scheduled task that
   // outlives the session directory.
   retrackers_migration_flush_erased_owners();
-  session_thread::thread()->stop_thread_wait();
+  if (session_thread::thread()->is_active())
+    session_thread::thread()->stop_thread_wait();
   session::ThreadSession::destroy_thread();
   torrent::cleanup();
   std::filesystem::remove_all(session_path);
@@ -1063,6 +1064,11 @@ TestCommandEvents::test_ui_command_from_closed_event_during_cleanup() {
 
 void
 TestCommandEvents::test_save_from_closed_event_during_cleanup() {
+  // Native: the fixture starts the session manager; this case needs one that never started.
+  session_thread::thread()->stop_thread_wait();
+  session::ThreadSession::destroy_thread();
+  session::ThreadSession::create_thread();
+
   control->view_manager()->insert("active");
 
   for (const char* command : {"d.save_resume", "d.save_full_session", "session.save"}) {
