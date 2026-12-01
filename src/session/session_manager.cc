@@ -128,6 +128,17 @@ SessionManager::save_resume_download(core::Download* download) {
 }
 
 void
+SessionManager::save_resume_download_or_throw(core::Download* download) {
+  if (m_path.empty())
+    return;
+
+  if (!m_active)
+    throw torrent::input_error("Session manager is not active.");
+
+  save_resume_download(download);
+}
+
+void
 SessionManager::save_full_download(core::Download* download) {
   assert(torrent::this_thread::thread() == torrent::main_thread::thread());
 
@@ -214,6 +225,17 @@ SessionManager::save_full_download_durable(core::Download* download) {
   if (const int error = DownloadStorer::save_and_move_streams(path, true, file_mode(), torrent_stream.get(),
                                                               rtorrent_stream.get(), libtorrent_stream.get()))
     report_file_mode_error(path, error);
+}
+
+void
+SessionManager::save_full_download_or_throw(core::Download* download) {
+  if (m_path.empty())
+    return;
+
+  if (!m_active)
+    throw torrent::input_error("Session manager is not active.");
+
+  save_full_download(download);
 }
 
 void

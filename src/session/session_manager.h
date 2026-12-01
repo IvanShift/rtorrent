@@ -69,7 +69,9 @@ public:
 
   void                save_full_download(core::Download* download);
   void                save_full_download_durable(core::Download* download);
+  void                save_full_download_or_throw(core::Download* download);
   void                save_resume_download(core::Download* download);
+  void                save_resume_download_or_throw(core::Download* download);
   void                remove_download(core::Download* download);
   void                drain_download_saves(core::Download* download);
 

@@ -44,6 +44,28 @@ TrackerTest::receive_failure(core::Download* download, const torrent::tracker::T
   torrent::utils::slot_list_call(download->info()->signal_tracker_failed(), std::string("offline"));
 }
 
+class TrackerTest {
+public:
+  static void receive_success(core::Download* download, const torrent::tracker::Tracker& tracker);
+  static void receive_failure(core::Download* download, const torrent::tracker::Tracker& tracker);
+};
+
+void
+TrackerTest::receive_success(core::Download* download, const torrent::tracker::Tracker& tracker) {
+  tracker.lock_and_call_state([](const auto& state) {
+      const_cast<torrent::tracker::TrackerState&>(state).add_success_request(1s);
+    });
+  torrent::utils::slot_list_call(download->info()->signal_tracker_success());
+}
+
+void
+TrackerTest::receive_failure(core::Download* download, const torrent::tracker::Tracker& tracker) {
+  tracker.lock_and_call_state([](const auto& state) {
+      const_cast<torrent::tracker::TrackerState&>(state).add_failed_request(1s);
+    });
+  torrent::utils::slot_list_call(download->info()->signal_tracker_failed(), std::string("offline"));
+}
+
 namespace {
 
 // Valid UTF-8 with a carriage return and a C0 control character.
