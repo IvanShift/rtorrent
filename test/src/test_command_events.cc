@@ -536,9 +536,11 @@ TestCommandEvents::test_load_reports_failing_inserted_new() {
 
   CPPUNIT_ASSERT_EQUAL(size_t{1}, control->core()->download_list()->size());
   auto download = control->core()->download_list()->begin()->get();
-  std::string message = "Download not saved, event action failed: controlled inserted_new failure";
+  std::string message = "Download event action failed: controlled inserted_new failure";
+  std::string logged  = "Download event action failed: " + rpc::call_command_string("d.hash", rpc::make_target(download)) + ": controlled inserted_new failure";
   CPPUNIT_ASSERT_EQUAL(message, download->message());
-  CPPUNIT_ASSERT_MESSAGE(captured_log, captured_log.find(rpc::call_command_string("d.hash", rpc::make_target(download)) + " : " + message) != std::string::npos);
+  CPPUNIT_ASSERT_MESSAGE(captured_log, captured_log.find(logged) != std::string::npos);
+  CPPUNIT_ASSERT_MESSAGE(captured_log, captured_log.find(logged) == captured_log.rfind(logged));
 }
 
 void
@@ -556,7 +558,7 @@ TestCommandEvents::test_load_with_erasing_and_failing_inserted_new() {
   perform_scheduled();
 
   CPPUNIT_ASSERT_EQUAL(std::string("resume-test"), handled);
-  CPPUNIT_ASSERT_EQUAL(size_t{0}, control->core()->download_list()->size());
+  CPPUNIT_ASSERT(control->core()->download_list()->empty());
   CPPUNIT_ASSERT_EQUAL(std::string("Download event action failed: controlled inserted_new failure"), control->core()->log_important()->back().message);
 }
 
@@ -833,6 +835,118 @@ TestCommandEvents::test_startup_record_guards() {
 
   core->startup_record_write();
   CPPUNIT_ASSERT(core->m_startup_written);
+}
+
+void
+TestCommandEvents::test_load_refuses_shutdown() {
+  utils::scope_guard restore([]() { control->m_shutdown_received = false; control->m_shutdown_quick = false; });
+  for (bool quick : {false, true}) {
+    int finished = 0;
+    core::DownloadFactory factory(control->core());
+    factory.slot_finished([&finished]() { ++finished; });
+    factory.load_raw_data(resume_torrent(-4));
+    factory.commit();
+    control->m_shutdown_received = !quick;
+    control->m_shutdown_quick = quick;
+    perform_scheduled();
+    CPPUNIT_ASSERT_EQUAL(1, finished);
+    CPPUNIT_ASSERT(control->core()->download_list()->empty());
+    control->m_shutdown_received = control->m_shutdown_quick = false;
+  }
+}
+
+void
+TestCommandEvents::test_try_close_refuses_erased_target() {
+  auto downloads = insert_downloads(1, missing_file, nullptr, 0, 2);
+  auto* list = control->core()->download_list();
+  auto retained = *list->begin();
+  auto lifetime = retained->lifetime();
+  insert_hidden_view("stopped", downloads)->set_event_added(torrent::Object(std::string(event_command) + "="));
+  erase_on = {{downloads[0], {downloads[0]}}};
+  CPPUNIT_ASSERT_THROW(rpc::call_command("d.try_close", torrent::Object(), rpc::make_target(downloads[0])), torrent::input_error);
+  CPPUNIT_ASSERT(lifetime.expired());
+  CPPUNIT_ASSERT_EQUAL(size_t{1}, list->size());
+  CPPUNIT_ASSERT_EQUAL(downloads[1], list->begin()->get());
+}
+
+void
+TestCommandEvents::test_resume_stopped_by_start_callback() {
+  auto* download = insert_downloads(1, missing_file, nullptr, 0, 1).front();
+  control->view_manager()->insert("active");
+  write_payload(download, 1);
+  mark_hash_checked(download, true);
+  rpc::call_command_set_value("d.hashing.set", 0, rpc::make_target(download));
+  download->download()->on_start([download]() {
+    download->download()->stop();
+    download->set_resume_flags(0);
+  });
+
+  control->core()->download_list()->resume(download);
+  CPPUNIT_ASSERT(!download->is_active());
+  CPPUNIT_ASSERT_EQUAL(uint32_t{0}, download->resume_flags());
+  CPPUNIT_ASSERT_EQUAL(int64_t{1}, rpc::call_command_value("d.state_counter", rpc::make_target(download)));
+}
+
+void
+TestCommandEvents::test_pause_closed_by_stop_callback() {
+  auto* download = insert_downloads(1, missing_file, nullptr, 0, 1).front();
+  control->view_manager()->insert("active");
+  write_payload(download, 1);
+  mark_hash_checked(download, true);
+  rpc::call_command_set_value("d.hashing.set", 0, rpc::make_target(download));
+  download->download()->start();
+  download->download()->on_stop([download]() { download->download()->close(); });
+
+  control->core()->download_list()->pause(download);
+  CPPUNIT_ASSERT(!download->is_open());
+  CPPUNIT_ASSERT_EQUAL(int64_t{0}, rpc::call_command_value("d.state_counter", rpc::make_target(download)));
+}
+
+void
+TestCommandEvents::test_hashing_pass_rechecks_opened_target() {
+  auto downloads = insert_downloads(1, missing_file, nullptr, 0, 2);
+  opened_action = [first = downloads[0]](core::Download* download) {
+    if (download == first)
+      download->download()->close();
+  };
+  walk_hashing(downloads[0]);
+  walk_hashing(downloads[1]);
+  CPPUNIT_ASSERT(!downloads[0]->is_open());
+  CPPUNIT_ASSERT_EQUAL(int64_t{1}, rpc::call_command_value("d.hashing", rpc::make_target(downloads[0])));
+  CPPUNIT_ASSERT(downloads[1]->is_open());
+}
+
+void
+TestCommandEvents::test_check_hash_reopened_target() {
+  control->view_manager()->insert("active");
+  auto downloads = insert_downloads(1, missing_file, nullptr, 0, 3);
+  for (auto* download : downloads) {
+    write_payload(download, 1);
+    rpc::call_command_set_value("d.hashing.set", 0, rpc::make_target(download));
+    download->download()->open();
+  }
+  downloads[0]->download()->on_close([d = downloads[0], once = true]() mutable {
+    if (once) {
+      once = false;
+      d->download()->open();
+    }
+  });
+  event_action = [second = downloads[1]](core::Download* d) {
+    if (d == second)
+      d->download()->open();
+  };
+  closed_action = [third = downloads[2]](core::Download* d) {
+    if (d == third)
+      d->download()->open();
+  };
+  for (auto* download : downloads) {
+    control->core()->download_list()->check_hash(download);
+    CPPUNIT_ASSERT(download->is_open());
+    CPPUNIT_ASSERT_EQUAL(int64_t{0}, rpc::call_command_value("d.hashing", rpc::make_target(download)));
+    CPPUNIT_ASSERT(download->bencode()->get_key("libtorrent_resume").has_key_value("bitfield"));
+  }
+  CPPUNIT_ASSERT_EQUAL(std::string("d1,d2"), handled);
+  CPPUNIT_ASSERT_EQUAL(1, closed_events);
 }
 
 void

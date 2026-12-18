@@ -167,7 +167,6 @@ TestCommandDownload::test_empty_file_list_base_path() {
 
 void
 TestCommandDownload::test_directory_validation() {
-  session::ThreadSession::create_thread();
   if (!rpc::commands.has("directory.default"))
     initialize_command_local();
 
@@ -176,6 +175,7 @@ TestCommandDownload::test_directory_validation() {
   const std::string root = resolve_path(temp);
   const auto old_default = rpc::call_command_string("directory.default");
   const auto old_magnet = control->core()->magnet_path();
+  const auto old_session = session_thread::manager()->path();
   rpc::call_command("directory.default.set", root + "/default/download");
   session_thread::manager()->set_path(root + "/session/data");
   control->core()->set_magnet_path(root + "/magnet/data");
@@ -184,11 +184,14 @@ TestCommandDownload::test_directory_validation() {
   auto* download = insert_download(&m_list, "directory-test.bin");
   for (const auto& invalid : std::vector<std::string>{
          "", "/", "/etc", "/etc/ssh", root, root + "/default",
-         root + "/default/download", root + "/session", root + "/session/data",
+         root + "/session", root + "/session/data",
          root + "/magnet", root + "/magnet/data",
          root + "/link/missing", root + "/other/../session", std::string("x\0y", 3)}) {
     CPPUNIT_ASSERT_THROW(download->set_directory(invalid), torrent::input_error);
   }
+
+  download->set_directory(root + "/default/download");
+  download->set_directory(root + "/default/download/");
 
   const char* home = std::getenv("HOME");
   if (home != nullptr && *home != '\0') {
@@ -206,7 +209,7 @@ TestCommandDownload::test_directory_validation() {
 
   rpc::call_command("directory.default.set", old_default);
   control->core()->set_magnet_path(old_magnet);
-  session::ThreadSession::destroy_thread();
+  session_thread::manager()->set_path(old_session);
   unlink((root + "/link").c_str());
   rmdir(root.c_str());
 }

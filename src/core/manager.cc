@@ -22,7 +22,7 @@
 #include <torrent/net/socket_address.h>
 #include <torrent/runtime/network_config.h>
 #include <torrent/runtime/network_manager.h>
-#include <torrent/utils/chrono.h>
+#include <torrent/ext/chrono.h>
 #include <torrent/system/thread.h>
 #include <torrent/utils/log.h>
 #include <torrent/utils/functional.h>
@@ -39,6 +39,7 @@
 #include "core/download_factory.h"
 #include "core/http_queue.h"
 #include "core/view.h"
+#include "core/view_manager.h"
 
 #include <torrent/runtime/client_config.h>
 
@@ -161,6 +162,9 @@ Manager::cleanup() {
   torrent::this_thread::scheduler()->erase(&m_task_startup_record);
 
   m_download_list->clear();
+
+  // Views hold the last download handles, release them before the library.
+  control->view_manager()->clear();
 
   torrent::cleanup();
 }
@@ -477,7 +481,7 @@ Manager::startup_record_write() {
     m_session_walk_seen = true;
   }
 
-  auto total = m_startup_slices == 0 ? 0 : (torrent::utils::time_since_epoch() - m_startup_begin).count() / 1000;
+  auto total = m_startup_slices == 0 ? 0 : (torrent::ext::time_since_epoch() - m_startup_begin).count() / 1000;
 
   lt_log_print(torrent::LOG_ERRORS, "startup-load: %s downloads=%u slices=%u total_ms=%lld files_opened=%llu files_closed=%llu session_ms=%lld longest_ms=%lld longest_files=%llu",
                m_startup_settings.c_str(), m_startup_downloads, m_startup_slices, (long long)total,
@@ -513,7 +517,7 @@ Manager::receive_hashing_changed() {
     foundHashing = foundHashing || (*itr)->is_hash_checking();
   }
 
-  auto walk_begin = torrent::utils::time_since_epoch();
+  auto walk_begin = torrent::ext::time_since_epoch();
   auto budget     = std::chrono::milliseconds(hashing_slice_ms());
   bool yield      = rpc::call_command_value("pieces.hash.slice_yield");
   int  quick      = 0;
@@ -558,7 +562,7 @@ Manager::receive_hashing_changed() {
       continue;
 
     try {
-      if ((yield ? opened : quick) != 0 && budget.count() != 0 && torrent::utils::time_since_epoch() >= walk_begin + budget) {
+      if ((yield ? opened : quick) != 0 && budget.count() != 0 && torrent::ext::time_since_epoch() >= walk_begin + budget) {
         if (yield)
           torrent::this_thread::scheduler()->wait_for(&m_task_hashing_slice, hashing_slice_delay);
 
@@ -581,6 +585,9 @@ Manager::receive_hashing_changed() {
 
       if (changed())
         return;
+
+      if (!(*itr)->is_open())
+        continue;
 
       // An open that works retires the failure an earlier pass reported.
       if ((*itr)->message().compare(0, std::strlen(hashing_failed_message), hashing_failed_message) == 0)

@@ -228,6 +228,11 @@ DownloadFactory::receive_commit() {
 
 void
 DownloadFactory::receive_success() {
+  if (control->is_shutdown_received() || control->is_shutdown_started()) {
+    lt_log_print(torrent::LOG_ERRORS, "Load refused during shutdown: %s", m_uri.c_str());
+    return receive_failed("Load refused during shutdown");
+  }
+
   // Each load is a unit of work: check() ends the pass when a walk now would
   // refuse or find other directories than the pass holds, so this load walks
   // again, refusing or following as a walk does.
@@ -271,7 +276,7 @@ DownloadFactory::receive_success() {
 
   const std::string rr_hash = torrent::utils::transform_to_hex_str(download->info()->hash());
   const auto refuse_load = [this, download]() {
-    torrent::download_remove(*download->download());
+    torrent::runtime::download_manager()->remove(*download->download());
     delete download;
     m_slot_finished();
   };
@@ -423,6 +428,9 @@ DownloadFactory::receive_success() {
   try {
     // Restoring a saved directory is allowed while a move claim keeps the download closed.
     stop_intent::ScopedRestorePath restore(m_session);
+    if (!m_session)
+      stop_intent::require_unleased(download);
+
     if (rtorrent->has_key_string("directory")) {
       rpc::call_command("d.directory_base.set", rtorrent->get_key("directory"), rpc::make_target(download));
 
@@ -581,9 +589,19 @@ DownloadFactory::receive_success() {
       // v1 candidate acknowledgement is owned by the ordinary inserted_new hook.
       if (rr_target_source.empty() ||
           (!m_session && !retrackers_migration_candidate_digest(rr_target_source).empty())) {
-        const std::string event_error = "Download event action failed: " + rr_hash + ": ";
-        rpc::commands.call_catch(m_session ? "event.download.inserted_session" : "event.download.inserted_new",
-                                 rpc::make_target(download), torrent::Object(), event_error.c_str());
+        const std::string event_error = "Download event action failed: ";
+
+        try {
+          rpc::call_command(m_session ? "event.download.inserted_session" : "event.download.inserted_new",
+                            torrent::Object(), rpc::make_target(download));
+        } catch (const torrent::input_error& e) {
+          lt_log_print(torrent::LOG_ERRORS, "%s%s: %s", event_error.c_str(), rr_hash.c_str(), e.what());
+
+          if (!m_session && lifetime.expired())
+            m_manager->push_log_std(event_error + e.what());
+          else if (!m_session)
+            download->set_message(event_error + e.what());
+        }
 
         // Saved after every inserted_new handler, so the values they set reach
         // the session (1279bd9f), and saved even when one of them throws.

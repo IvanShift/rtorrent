@@ -58,7 +58,7 @@ validate_directory(const std::string& path) {
 
   auto* home = std::getenv("HOME");
 
-  const std::array<std::pair<std::string, bool>, 16> protected_directories{{
+  const std::array<std::pair<std::string, bool>, 15> protected_directories{{
       // These implicitly protect root.
       {"/etc",   true},
       {"/boot",  true},
@@ -74,8 +74,6 @@ validate_directory(const std::string& path) {
 
       {session_thread::session_path(), true},
       {control->core()->magnet_path(), true},
-
-      {rpc::call_command_string("directory.default"), false},
 
       {home != nullptr ? home : "", false}
     }};
@@ -94,6 +92,17 @@ validate_directory(const std::string& path) {
     if (include_children && contains_directory(protected_directory, directory))
       throw torrent::input_error("Download directory is a child of a protected directory: '" + protected_path + "'.");
   }
+
+  // Clients send the default itself, which stays usable; its ancestors do not.
+  auto default_path = rpc::call_command_string("directory.default");
+
+  if (default_path.empty())
+    return;
+
+  auto default_directory = normalize_directory(default_path);
+
+  if (directory != default_directory && contains_directory(directory, default_directory))
+    throw torrent::input_error("Download directory is protected: '" + default_path + "'.");
 }
 
 }

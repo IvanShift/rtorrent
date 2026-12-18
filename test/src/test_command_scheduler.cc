@@ -123,7 +123,7 @@ add_downloads(int count) {
     auto download = new_download();
 
     control->core()->download_list()->insert(download);
-    download->set_directory(temp_dir);
+    download->set_initial_directory(temp_dir);
     mark_hash_checked(download);
 
     downloads.push_back(download);

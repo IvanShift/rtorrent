@@ -197,6 +197,11 @@ TestDownloadList::test_lifetime_expires_on_erase_and_clear() {
   m_list.erase_ptr(retained.get());
   CPPUNIT_ASSERT(lifetime.expired());
 
+  CPPUNIT_ASSERT_THROW(m_list.erase_ptr(retained.get()), torrent::input_error);
+  auto* replacement = insert_download(&m_list, "test_download_list");
+  CPPUNIT_ASSERT_THROW(m_list.erase_ptr(retained.get()), torrent::input_error);
+  CPPUNIT_ASSERT_EQUAL(replacement, m_list.find_hex_ptr(m_hex.c_str()));
+
   auto* download = insert_download(&m_list, "test_download_clear_lifetime");
   retained = *m_list.find(download->info()->hash());
   lifetime = retained->lifetime();

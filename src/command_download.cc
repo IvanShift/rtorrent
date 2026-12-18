@@ -4308,16 +4308,18 @@ replay_stop_close_terminal(core::Download* download, const std::string& job) {
           rpc::call_command_value("d.state", rpc::make_target(download)) != 0)
         throw torrent::input_error("stop claim: DONE open replay found a different path or state");
       if (!download->is_open()) {
-        stop_intent::ScopedOwnerRestore owner;
+        stop_intent::ScopedOwnerRestore owner(download);
         rpc::call_command("d.open", torrent::Object(), rpc::make_target(download));
       }
+      if (!download->is_open())
+        throw torrent::input_error("stop claim: DONE open replay did not restore open state");
     }
-    return claim.mode == 'S' || claim.mode == 'O' ? 1 : 0;
+    return current && (claim.mode == 'S' || claim.mode == 'O') ? 1 : 0;
   }
   if (current && (claim.mode == 'S' || claim.mode == 'O') && stop_intent::checker_owned(download))
     throw torrent::input_error("stop claim: checker ownership appeared before terminal replay");
   {
-    stop_intent::ScopedOwnerRestore owner;
+    stop_intent::ScopedOwnerRestore owner(download);
     // The final effective root survives a stale saved session independently of run intent.
     if (download->file_list()->root_dir() != claim.path)
       download->set_base_directory(claim.path);
@@ -4325,6 +4327,8 @@ replay_stop_close_terminal(core::Download* download, const std::string& job) {
     if (current && claim.mode == 'S') {
       if (rpc::call_command_value("d.state", target) == 0)
         rpc::call_command("d.start", torrent::Object(), target);
+      if (rpc::call_command_value("d.state", target) == 0)
+        throw torrent::input_error("stop claim: terminal start did not restore run state");
       if (!download->is_active())
         control->core()->download_list()->resume_default(download);
     }
@@ -5053,8 +5057,7 @@ initialize_command_download() {
       return torrent::Object();
     stop_intent::record(download);
     stop_intent::ScopedSuppress suppress;
-    rpc::parse_command_single(target, "view.set_visible=stopped");
-    rpc::call_command("d.close", torrent::Object(), target);
+    rpc::parse_command_multiple_std("view.set_visible=stopped;d.close=", target);
     return torrent::Object();
   });
 

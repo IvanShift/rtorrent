@@ -4186,12 +4186,141 @@ def plain_load_progress_visible(daemon):
 CASES.update({'plain-load-progress-visible': plain_load_progress_visible})
 
 
+def move_replay_callback(daemon, action):
+    call = daemon.call
+    job = 'a' * 32
+    other_job = 'b' * 32
+    other = daemon.fixture('move-replay-other', start=False)
+    other_receipt = call('d.stop_close_claim', other, other_job)
+    running = action in ('start', 'stop')
+    h = daemon.fixture('move-replay-owner', start=running)
+    if running:
+        daemon.wait(lambda: call('d.is_active', h) == 1, 'active before Move')
+    else:
+        call('d.open', h)
+    receipt = call('d.stop_close_claim', h, job)
+    token = receipt.split('|')[0]
+    assert receipt.split('|')[1:4] == (['1', '1', '1'] if running else ['0', '1', '0']), receipt
+    state = lambda: [call(name, h) for name in ('d.state', 'd.is_open', 'd.is_active')]
+    phase = lambda: call('d.stop_close_claim_state', h, job)
+    assert state() == [0, 0, 0]
+    pid = call('system.pid')
+    if action == 'done':
+        assert call('d.open_if_stop_close_claim', h, token) == 1
+        assert state() == [0, 1, 0]
+        assert phase() == 'done|O|' + receipt
+        restart_clean(daemon,
+                      'method.set_key=event.download.opened,move_reclose,"d.custom1.set=opened;d.close="',
+                      'method.set_key=event.download.inserted_session,move_tail,"d.custom2.set=after"')
+        pid = call('system.pid')
+        assert call('d.custom1', h) == 'opened'
+        assert call('d.custom2', h) == ''
+        assert state() == [0, 0, 0]
+        assert phase() == 'done|O|' + receipt
+        assert call('d.replay_stop_close_claim', h, job) == 0
+    elif action == 'erasedata':
+        # The restoring owner may open its target, not start an erase of it.
+        values = erasedata_tuple(daemon, h)
+        call('method.set_key', '', 'event.download.opened', 'move_ed', 'system.erasedata.prepare=' + ','.join(values))
+        assert call('d.open_if_stop_close_claim', h, token) == 1
+        call('method.set_key', '', 'event.download.opened', 'move_ed')
+        assert erasedata_call(daemon, 'state', values)['phase'] == 'missing'
+        assert not call('d.message', h).startswith('erasedata:')
+        assert phase() == 'done|O|' + receipt
+        assert state() == [0, 1, 0]
+    elif action in ('close', 'stop'):
+        event = 'hash_queued' if running else 'opened'
+        call('method.set_key', '', 'event.download.' + event, 'move_stop', 'd.custom1.set=entered;d.' + action + '=')
+        method = 'd.start_if_stop_close_claim' if running else 'd.open_if_stop_close_claim'
+        expect_fault(lambda: call(method, h, token), 'stop claim:')
+        assert call('d.custom1', h) == 'entered'
+        assert phase() == ('terminal|S|' if running else 'terminal|O|') + receipt
+        assert state() == [0, 0, 0]
+        assert call('d.hashing', h) == 0
+        assert [h] not in call('d.multicall2', '', 'active', 'd.hash=')
+        assert int(call('d.stop_generation', h)[-16:], 16) == int(token[-16:], 16) + 1
+        call('method.set_key', '', 'event.download.' + event, 'move_stop')
+        assert call('d.replay_stop_close_claim', h, job) == 0
+        assert state() == [0, 0, 0]
+    else:
+        victim = other if action.startswith('other') else h
+        nested = 'd.open=' if action == 'other-open' else 'd.erase='
+        call('method.insert', '', 'test.move.erase', 'simple', 'd.custom1.set=entered;' + nested + ';d.custom2.set=after')
+        command = 'test.move.erase='
+        if action.startswith('other'):
+            command = 'd.multicall.filtered=main,"equal=d.hash=,cat=' + other + '",test.move.erase='
+        event = 'event.download.hash_queued' if running else 'event.download.opened'
+        call('method.set_key', '', event, 'move_erase', command)
+        method = 'd.start_if_stop_close_claim' if running else 'd.open_if_stop_close_claim'
+        assert call(method, h, token) == 1
+        assert call('d.custom1', victim) == 'entered'
+        assert call('d.custom2', victim) == ''
+        assert phase() == ('done|S|' if running else 'done|O|') + receipt
+        if running:
+            daemon.wait(lambda: state() == [1, 1, 1], 'running after Move')
+        else:
+            assert state() == [0, 1, 0]
+        expect_fault(lambda: call('d.erase', h), 'reserved')
+    assert call('system.pid') == pid
+    assert call('d.stop_close_claim_state', other, other_job) == 'active|' + other_receipt
+    assert [call(name, other) for name in ('d.state', 'd.is_open', 'd.is_active')] == [0, 0, 0]
+    assert sorted(call('download_list', '')) == sorted([h, other])
+
+
+CASES.update({'move-replay-' + action: lambda daemon, action=action: move_replay_callback(daemon, action)
+              for action in ('other', 'other-open', 'erase', 'start', 'stop', 'close', 'done', 'erasedata')})
+
+
+def directory_default_explicit(daemon):
+    # Clients send directory.default itself on add and Move; its ancestors stay protected.
+    default = daemon.call('directory.default')
+    name = 'default-explicit'
+    (daemon.directory / 'dl' / name).write_bytes(b'xxxxxxxx')
+    info = fixture_info(name)
+    h = hashlib.sha1(encode(info)).hexdigest().upper()
+    (daemon.directory / (name + '.torrent')).write_bytes(encode({'info': info}))
+    assert daemon.call('load.start', '', '/data/' + name + '.torrent',
+                       'd.directory.set=' + default + '/', 'd.custom.set=tail,yes') == 0
+    daemon.wait(lambda: daemon.call('d.hash', h) == h, 'explicit default load')
+    daemon.wait(lambda: daemon.call('d.is_active', h) == 1, 'explicit default start')
+    assert [daemon.call(m, h) for m in ('d.hashing_failed', 'd.message')] == [0, '']
+    assert daemon.call('d.custom', h, 'tail') == 'yes'
+    expect_fault(lambda: daemon.call('d.directory.set', h, str(pathlib.PurePosixPath(default).parent)), 'protected')
+    m = daemon.fixture('default-claim', start=False, multi=True)
+    token = daemon.call('d.stop_close_claim', m, 'a' * 32).split('|')[0]
+    assert daemon.call('d.directory.set_if_stop_close_claim', m, token, default) == 1
+    assert daemon.call('d.directory', m) == default.rstrip('/') + '/default-claim'
+
+
+def load_refuses_move_claim(daemon):
+    witness = daemon.fixture('claim-witness', start=False)
+    daemon.call('d.stop', witness)
+    pid = daemon.call('system.pid')
+    info = fixture_info('reserved')
+    hash_ = hashlib.sha1(encode(info)).hexdigest().upper()
+    claim = daemon.session / '.rutorrent-stop-intents' / (hash_ + '.claim')
+    claim.write_text('a' * 32 + ':0000000000000001\n')
+    claim.chmod(0o600)
+    raw = xmlrpc.client.Binary(encode({'info': info}))
+    daemon.call('load.raw_start', '', raw)
+    error = 'RR load initialization refused: ' + hash_ + ': stop claim: download is reserved for a file operation'
+    log = daemon.directory / 'native.log'
+    daemon.wait(lambda: error in log.read_text() or hash_ in daemon.call('download_list', ''), 'reserved load')
+    assert daemon.call('download_list', '') == [witness]
+    assert log.read_text().count(error) == 1
+    claim.unlink()
+    daemon.call('load.raw_start', '', raw)
+    daemon.wait(lambda: daemon.call('d.hash', hash_) == hash_, 'retry after lease release')
+    assert daemon.call('system.pid') == pid and daemon.call('d.hash', witness) == witness
+
+
 def inserted_new_failure_keeps_download(daemon):
     # A throwing inserted_new handler (its key sorts before the old ~_save_full)
     # and a throwing creation command each leave a new download that survives a
     # normal restart, the latter stopped; both failures reach the errors log.
     daemon.call('method.set_key', '', 'event.download.inserted_new', 'j9_throw', 't.url=')
     hook = daemon.fixture('hook-failure')
+    assert daemon.call('d.message', hook) == 'Download event action failed: Target of wrong type to generic command.'
     info = fixture_info('command-failure')
     command = hashlib.sha1(encode(info)).hexdigest().upper()
     (daemon.directory / 'command-failure.torrent').write_bytes(encode({'info': info}))
@@ -4204,7 +4333,7 @@ def inserted_new_failure_keeps_download(daemon):
     assert docker('inspect', '-f', '{{.State.ExitCode}}', daemon.name).stdout.strip() == '0'
     docker('rm', daemon.name)
     log = (daemon.directory / 'native.log').read_text()  # The restart reopens the log.
-    assert 'Download event action failed: ' + hook + ': Target of wrong type' in log, log[-2000:]
+    assert log.count('Download event action failed: ' + hook + ': Target of wrong type') == 1, log[-2000:]
     assert any(command in line for line in log.splitlines() if 'Command on torrent creation failed: ' in line), \
         log[-2000:]
     with open(daemon.directory / 'test.rc', 'a') as rc:
@@ -4243,7 +4372,9 @@ def inserted_new_save_follows_handlers(daemon):
     assert not list(daemon.session.glob(erased + '.torrent*')), sorted(p.name for p in daemon.session.iterdir())
 
 
-CASES.update({'inserted-new-failure-keeps-download': inserted_new_failure_keeps_download,
+CASES.update({'directory-default-explicit': directory_default_explicit,
+              'load-refuses-move-claim': load_refuses_move_claim,
+              'inserted-new-failure-keeps-download': inserted_new_failure_keeps_download,
               'inserted-new-save-follows-handlers': inserted_new_save_follows_handlers})
 
 

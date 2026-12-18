@@ -16,6 +16,12 @@ class TestCommandEvents : public test_fixture {
   CPPUNIT_TEST(test_walk_waits_for_quick_checked_download);
   CPPUNIT_TEST(test_hash_done_keeps_files_the_walk_opened);
   CPPUNIT_TEST(test_startup_record_guards);
+  CPPUNIT_TEST(test_load_refuses_shutdown);
+  CPPUNIT_TEST(test_try_close_refuses_erased_target);
+  CPPUNIT_TEST(test_resume_stopped_by_start_callback);
+  CPPUNIT_TEST(test_pause_closed_by_stop_callback);
+  CPPUNIT_TEST(test_hashing_pass_rechecks_opened_target);
+  CPPUNIT_TEST(test_check_hash_reopened_target);
   CPPUNIT_TEST(test_hashing_pass_refuses_shutdown);
   CPPUNIT_TEST(test_startup_record_clamps_slice_ms);
 
@@ -80,6 +86,12 @@ public:
   void test_walk_waits_for_quick_checked_download();
   void test_hash_done_keeps_files_the_walk_opened();
   void test_startup_record_guards();
+  void test_load_refuses_shutdown();
+  void test_try_close_refuses_erased_target();
+  void test_resume_stopped_by_start_callback();
+  void test_pause_closed_by_stop_callback();
+  void test_hashing_pass_rechecks_opened_target();
+  void test_check_hash_reopened_target();
   void test_hashing_pass_refuses_shutdown();
   void test_startup_record_clamps_slice_ms();
   void test_journal_readers_in_session_pass();

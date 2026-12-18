@@ -318,7 +318,12 @@ DownloadList::replay_deferred_completion(Download* download) {
 
 void
 DownloadList::erase_ptr(Download* download) {
-  erase(find(download->info()->hash()));
+  auto itr = find(download->info()->hash());
+
+  if (itr == end() || itr->get() != download)
+    throw torrent::input_error("Download was removed.");
+
+  erase(itr);
 }
 
 void
@@ -340,7 +345,8 @@ DownloadList::erase(iterator itr, bool retire_stop_intent) {
   if ((*itr)->is_erasing())
     return std::next(itr);
 
-  stop_intent::require_unleased(itr->get());
+  // A restoring owner still may not erase its reserved target.
+  stop_intent::require_unleased(itr->get(), false);
   const std::string erase_hash = torrent::utils::transform_to_hex_str((*itr)->info()->hash());
   if (retrackers_migration_original_claim_active(erase_hash) &&
       rr_native_capture_erase_hash != erase_hash &&
@@ -424,7 +430,7 @@ DownloadList::open_throw(Download* download) {
   if (retrackers_migration_candidate_activity_held(
       torrent::utils::transform_to_hex_str(download->info()->hash())))
     throw torrent::input_error("RR candidate open held until durable release.");
-  if (!stop_intent::owner_open() && !stop_intent::terminal_activity_allowed(download))
+  if (!stop_intent::owner_open(download) && !stop_intent::terminal_activity_allowed(download))
     stop_intent::require_unleased(download);
 
   lt_log_print_hash(torrent::LOG_TORRENT_DEBUG, download->info()->hash(), "download_list : opening download");
@@ -636,7 +642,7 @@ DownloadList::resume(Download* download, int flags, bool keep_files) {
     lt_log_print(torrent::LOG_TORRENT_EVENTS, "RR candidate resume held until durable release");
     return;
   }
-  if (!stop_intent::owner_restoring() && !stop_intent::terminal_activity_allowed(download) &&
+  if (!stop_intent::owner_restoring(download) && !stop_intent::terminal_activity_allowed(download) &&
       !stop_intent::held(download).empty()) {
     lt_log_print(torrent::LOG_TORRENT_EVENTS, "Stop claim held native resume");
     return;
@@ -747,7 +753,10 @@ DownloadList::resume(Download* download, int flags, bool keep_files) {
     // Update the priority to ensure it has the correct
     // seeding/unfinished modifiers.
     download->set_priority(download->priority());
-    download->download()->start(keep_files ? download->resume_flags() | torrent::Download::start_keep_files : download->resume_flags());
+    download->download()->start(keep_files ? download->resume_flags() | torrent::runtime::download_start_keep_files : download->resume_flags());
+
+    if (lifetime.expired() || !download->download()->info()->is_active())
+      return;
 
     // A start that works retires the failure an earlier resume reported.
     if (download->message().starts_with(resume_failed_message))
@@ -811,6 +820,10 @@ DownloadList::pause(Download* download, int flags) {
       return;
 
     download->download()->stop(flags);
+
+    if (lifetime.expired() || !download->is_open())
+      return;
+
     torrent::resume_save_progress(*download->download(), download->download()->bencode()->get_key("libtorrent_resume"));
 
     // TODO: This is actually for pause, not stop... And doesn't get
@@ -1000,6 +1013,15 @@ DownloadList::hash_queue(Download* download, int type) {
   // HACK
   if (download->is_open()) {
     auto lifetime = download->lifetime();
+    auto closed   = [&]() {
+      if (lifetime.expired())
+        return false;
+
+      if (download->is_open())
+        throw torrent::input_error("Download was reopened before its hash check was queued.");
+
+      return true;
+    };
 
     pause(download, torrent::runtime::download_stop_skip_tracker);
 
@@ -1008,14 +1030,17 @@ DownloadList::hash_queue(Download* download, int type) {
 
     download->download()->close();
 
+    if (!closed())
+      return;
+
     DL_TRIGGER_EVENT(download, "event.download.hash_removed");
 
-    if (lifetime.expired())
+    if (!closed())
       return;
 
     DL_TRIGGER_EVENT(download, "event.download.closed");
 
-    if (lifetime.expired())
+    if (!closed())
       return;
   }
 

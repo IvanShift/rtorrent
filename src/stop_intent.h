@@ -435,17 +435,20 @@ inline std::string receipt(const Lease& claim) {
          "|" + std::to_string(claim.active) + "|" + claim.local_id;
 }
 
-inline thread_local unsigned owner_restore_depth = 0;
+inline thread_local core::Download* owner_restore_target = nullptr;
 struct ScopedOwnerRestore {
-  ScopedOwnerRestore() { ++owner_restore_depth; }
-  ~ScopedOwnerRestore() { --owner_restore_depth; }
+  explicit ScopedOwnerRestore(core::Download* download) : previous_(owner_restore_target) { owner_restore_target = download; }
+  ~ScopedOwnerRestore() { owner_restore_target = previous_; }
   ScopedOwnerRestore(const ScopedOwnerRestore&) = delete;
   ScopedOwnerRestore& operator=(const ScopedOwnerRestore&) = delete;
+private:
+  core::Download* previous_;
 };
-inline bool owner_restoring() { return owner_restore_depth != 0; }
+inline bool owner_restoring(core::Download* download) { return download != nullptr && owner_restore_target == download; }
 
-inline void require_unleased(core::Download* download) {
-  if (!owner_restoring() && !held(download).empty()) throw torrent::input_error("stop claim: download is reserved for a file operation");
+inline void require_unleased(core::Download* download, bool owner_may_restore = true) {
+  if (!(owner_may_restore && owner_restoring(download)) && !held(download).empty())
+    throw torrent::input_error("stop claim: download is reserved for a file operation");
 }
 
 inline bool checker_marker_key(const std::string& key) {
@@ -493,7 +496,7 @@ struct ScopedOwnerOpen {
   ScopedOwnerOpen(const ScopedOwnerOpen&) = delete;
   ScopedOwnerOpen& operator=(const ScopedOwnerOpen&) = delete;
 };
-inline bool owner_open() { return owner_open_depth != 0 || owner_restoring(); }
+inline bool owner_open(core::Download* download) { return owner_open_depth != 0 || owner_restoring(download); }
 
 inline Lease finish_claim(core::Download* download, const std::string& expected, bool& current) {
   Lease claim = lease(download);

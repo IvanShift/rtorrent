@@ -28,7 +28,7 @@ EraseRecord erasedata_require(const EraseRecord& wanted) {
   return actual;
 }
 std::string erasedata_guard_refusal(core::Download* d) {
-  if (!stop_intent::owner_restoring() && !stop_intent::held(d).empty())
+  if (!stop_intent::held(d).empty())
     return "independent-file-operation-owner";
   const auto h = edlife::hash(d);
   core::file_jobs::Record move;
