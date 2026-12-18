@@ -25,6 +25,8 @@
 #include <torrent/data/file_utils.h>
 #include <torrent/net/http_stack.h>
 #include <torrent/runtime/client_config.h>
+#include <torrent/runtime/download_manager.h>
+#include <torrent/runtime/runtime.h>
 #include <torrent/utils/string_manip.h>
 
 #include "control.h"
@@ -398,7 +400,7 @@ DownloadFactory::receive_success() {
 
   // Skip forcing trackers to scrape when rtorrent starts
   if (m_initLoad && rpc::call_command_value("trackers.delay_scrape"))
-    download->set_resume_flags(torrent::Download::start_skip_tracker);
+    download->set_resume_flags(torrent::runtime::download_start_skip_tracker);
 
   // Check first if we already have these values set in the session
   // torrent, so that it is safe to change the values.
@@ -412,7 +414,7 @@ DownloadFactory::receive_success() {
 
     lt_log_print(torrent::LOG_ERRORS, "%s: %s", msg.c_str(), m_uri.c_str());
 
-    torrent::download_remove(*download->download());
+    torrent::runtime::download_manager()->remove(*download->download());
     delete download;
 
     return receive_failed(msg);
@@ -428,12 +430,12 @@ DownloadFactory::receive_success() {
       auto& metadata_path = control->core()->magnet_path();
 
       if (!metadata_path.empty())
-        rpc::call_command("d.directory.set", metadata_path, rpc::make_target(download));
+        download->set_initial_directory(metadata_path);
       else
-        rpc::call_command("d.directory.set", session_thread::session_path(), rpc::make_target(download));
+        download->set_initial_directory(session_thread::session_path());
 
     } else {
-      rpc::call_command("d.directory.set", m_variables["directory"], rpc::make_target(download));
+      download->set_initial_directory(m_variables["directory"].as_string());
     }
   } catch (const torrent::input_error& e) {
     const std::string msg = "RR load initialization refused: " + rr_hash + ": " + e.what();

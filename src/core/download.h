@@ -4,11 +4,12 @@
 #include <memory>
 #include <optional>
 #include <torrent/common.h>
-#include <torrent/download.h>
 #include <torrent/download_info.h>
 #include <torrent/hash_string.h>
 #include <torrent/data/file_list.h>
+#include <torrent/download/download.h>
 #include <torrent/peer/connection_list.h>
+#include <torrent/runtime/runtime.h>
 #include <torrent/tracker/wrappers.h>
 
 #include "globals.h"
@@ -17,14 +18,14 @@ namespace core {
 
 class Download {
 public:
-  typedef torrent::Download             download_type;
+  typedef torrent::download::Download   download_type;
   typedef torrent::FileList             file_list_type;
   typedef torrent::PeerList             peer_list_type;
   typedef torrent::TrackerList          tracker_list_type;
   typedef torrent::ConnectionList       connection_list_type;
   typedef download_type::ConnectionType connection_type;
 
-  static constexpr uint32_t default_resume_flags = ~uint32_t{} & ~torrent::Download::open_enable_fallocate & ~torrent::Download::start_keep_files;
+  static constexpr uint32_t default_resume_flags = ~uint32_t{} & ~torrent::runtime::download_open_enable_fallocate & ~torrent::runtime::download_start_keep_files;
 
   static const int variable_hashing_stopped = 0;
   static const int variable_hashing_initial = 1;
@@ -55,10 +56,8 @@ public:
   bool                is_quick_hashed() const                  { return m_quickHashed; }
   bool                is_quick_hashed_after_open() const       { return m_quickHashedAfterOpen; }
 
-  // Expires once the download is erased, even if other owners keep the
-  // object alive. Take it before triggering events that may erase.
-  std::weak_ptr<void> lifetime() const                         { return m_lifetime; }
-  void                release_lifetime()                       { m_lifetime.reset(); }
+  // Expires once libtorrent removes the download. Take it before events that may erase.
+  std::weak_ptr<void> lifetime() const;
 
   bool                insertion_deferred() const               { return m_insertionDeferred; }
   void                set_insertion_deferred(bool value)        { m_insertionDeferred = value; }
@@ -101,6 +100,7 @@ public:
   void                set_resume_flags(uint32_t flags)         { m_resumeFlags = flags; }
 
   void                set_directory(const std::string& path);
+  void                set_initial_directory(const std::string& path);
   void                set_base_directory(const std::string& path);
 
   void                set_throttle_name(const std::string& name);
@@ -130,11 +130,15 @@ private:
   bool                m_insertionDeferred{};
   bool                m_completionDeferred{};
   std::optional<std::string> m_erasedataStopGeneration;
-  std::shared_ptr<void> m_lifetime{std::make_shared<char>()};
   std::string         m_message;
   uint32_t            m_resumeFlags{default_resume_flags};
   unsigned int        m_group{};
 };
+
+inline std::weak_ptr<void>
+Download::lifetime() const {
+  return m_download.lifetime();
+}
 
 inline bool
 Download::operator == (const std::string& str) const {

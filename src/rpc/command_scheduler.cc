@@ -8,7 +8,7 @@
 #include <torrent/utils/log.h>
 #include <time.h>
 #include <torrent/exceptions.h>
-#include <torrent/utils/chrono.h>
+#include <torrent/ext/chrono.h>
 
 #include "rpc/command_scheduler_item.h"
 #include "rpc/parse_commands.h"
@@ -113,7 +113,7 @@ CommandScheduler::parse(const std::string& key,
   item->command() = command;
   item->set_interval(interval);
 
-  item->enable(torrent::utils::ceil_seconds(torrent::this_thread::cached_time() + std::chrono::seconds(absolute)));
+  item->enable(torrent::ext::ceil_seconds(torrent::this_thread::cached_time() + std::chrono::seconds(absolute)));
 }
 
 uint32_t

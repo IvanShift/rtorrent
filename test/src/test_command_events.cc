@@ -9,6 +9,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
@@ -23,6 +24,7 @@
 #include <torrent/exceptions.h>
 #include <torrent/object.h>
 #include <torrent/object_stream.h>
+#include <torrent/runtime/download_manager.h>
 #include <torrent/torrent.h>
 #include <torrent/system/callbacks.h>
 #include <torrent/system/scheduler.h>
@@ -140,10 +142,19 @@ std::function<void(core::Download*)>                    closed_action;
 std::function<void(core::Download*)>                    opened_action;
 std::function<void(core::Download*)>                    queued_action;
 std::function<void(core::Download*)>                    event_action;
+std::function<void(core::Download*)>                    erase_observer;
 int                                                     hash_failed_events;
 int                                                     closed_events;
 
 std::map<core::Download*, std::vector<core::Download*>> erase_on;
+
+torrent::Object
+cmd_erase_observer(core::Download* download, const torrent::Object&) {
+  if (erase_observer)
+    erase_observer(download);
+
+  return torrent::Object();
+}
 
 torrent::Object
 cmd_event(core::Download* download, const torrent::Object&) {
@@ -224,7 +235,7 @@ insert_downloads(int64_t state, const std::string& tied_to_file, core::DownloadL
     object->insert_key("info", info);
     object->insert_key("rtorrent", rtorrent);
 
-    auto download = new core::Download(torrent::download_add(object, 0));
+    auto download = new core::Download(torrent::runtime::download_manager()->add_new(std::unique_ptr<torrent::Object>(object), 0));
     list->insert(download);
     downloads.push_back(download);
   }
@@ -414,7 +425,9 @@ TestCommandEvents::setUp() {
     CMD2_DL("event.download.closed", &cmd_closed);
     CMD2_DL("event.download.opened", &cmd_opened);
     CMD2_DL("event.download.hash_queued", &cmd_queued);
+    CMD2_DL("event.download.inserted_new", &cmd_event);
     CMD2_DL("test.command_events.failing_event", &cmd_failing_event);
+    CMD2_DL("test.command_events.erase_observer", &cmd_erase_observer);
   }
 
   char temporary[] = "/tmp/rtorrent_test_command_events_XXXXXX";
@@ -429,6 +442,7 @@ TestCommandEvents::setUp() {
   opened_action = {};
   queued_action = {};
   event_action = {};
+  erase_observer = {};
   hash_failed_events = 0;
   closed_events = 0;
   erase_on.clear();
@@ -508,8 +522,48 @@ TestCommandEvents::test_session_load_resume_progress() {
 }
 
 void
+TestCommandEvents::test_load_reports_failing_inserted_new() {
+  TemporaryTorrent file(resume_torrent(-4));
+  auto args = torrent::Object::create_list();
+  args.as_list().push_back(file.path());
+
+  event_action = [](core::Download*) { throw torrent::input_error("controlled inserted_new failure"); };
+  torrent::log_open_output("test_events_log", [](const char* data, size_t size, int) { captured_log.append(data, size); });
+  torrent::log_add_group_output(torrent::LOG_ERRORS, "test_events_log");
+
+  rpc::call_command("load.normal", args);
+  perform_scheduled();
+
+  CPPUNIT_ASSERT_EQUAL(size_t{1}, control->core()->download_list()->size());
+  auto download = control->core()->download_list()->begin()->get();
+  std::string message = "Download not saved, event action failed: controlled inserted_new failure";
+  CPPUNIT_ASSERT_EQUAL(message, download->message());
+  CPPUNIT_ASSERT_MESSAGE(captured_log, captured_log.find(rpc::call_command_string("d.hash", rpc::make_target(download)) + " : " + message) != std::string::npos);
+}
+
+void
+TestCommandEvents::test_load_with_erasing_and_failing_inserted_new() {
+  TemporaryTorrent file(resume_torrent(-4));
+  auto args = torrent::Object::create_list();
+  args.as_list().push_back(file.path());
+
+  event_action = [](core::Download* download) {
+    control->core()->download_list()->erase_ptr(download);
+    throw torrent::input_error("controlled inserted_new failure");
+  };
+
+  rpc::call_command("load.normal", args);
+  perform_scheduled();
+
+  CPPUNIT_ASSERT_EQUAL(std::string("resume-test"), handled);
+  CPPUNIT_ASSERT_EQUAL(size_t{0}, control->core()->download_list()->size());
+  CPPUNIT_ASSERT_EQUAL(std::string("Download event action failed: controlled inserted_new failure"), control->core()->log_important()->back().message);
+}
+
+void
 TestCommandEvents::tearDown() {
   event_action = {};
+  erase_observer = {};
   closed_action = {};
   erase_on.clear();
   torrent::log_close_output("test_events_log");
@@ -530,6 +584,33 @@ TestCommandEvents::tearDown() {
   session::ThreadSession::destroy_thread();
   torrent::cleanup();
   std::filesystem::remove_all(session_path);
+}
+
+void
+TestCommandEvents::test_erase_keeps_lifetime_during_view_callback() {
+  auto downloads = insert_downloads(0, existing_file, nullptr, 0, 1);
+  auto* list     = control->core()->download_list();
+  auto retained  = *list->find(downloads[0]->info()->hash());
+  auto lifetime  = retained->lifetime();
+  auto* view     = *control->view_manager()->insert("erase_observer");
+  bool called{};
+  bool alive_during_callback{};
+  bool present_after_reentry{};
+
+  erase_observer = [&](core::Download* download) {
+    called = true;
+    alive_during_callback = !lifetime.expired() && download->is_erasing();
+    list->erase_ptr(download);
+    present_after_reentry = list->find(download->info()->hash()) != list->end();
+  };
+  view->set_event_removed(torrent::Object("test.command_events.erase_observer="));
+
+  list->erase_ptr(downloads[0]);
+
+  CPPUNIT_ASSERT(called);
+  CPPUNIT_ASSERT(alive_during_callback);
+  CPPUNIT_ASSERT(present_after_reentry);
+  CPPUNIT_ASSERT(lifetime.expired());
 }
 
 void
@@ -987,6 +1068,22 @@ TestCommandEvents::test_close_directly_open_with_erasing_handler() {
 }
 
 void
+TestCommandEvents::test_opened_event_fires_once() {
+  auto downloads = insert_downloads(0, existing_file);
+  int opened_count{};
+  opened_action = [&](core::Download* download) {
+    CPPUNIT_ASSERT(download == downloads[0]);
+    opened_count++;
+  };
+
+  control->core()->download_list()->open_throw(downloads[0]);
+  control->core()->download_list()->open_throw(downloads[0]);
+
+  CPPUNIT_ASSERT_EQUAL(1, opened_count);
+  CPPUNIT_ASSERT(control->core()->download_list()->close_files(downloads[0]));
+}
+
+void
 TestCommandEvents::test_quick_shutdown_with_erasing_handlers() {
   auto downloads = insert_downloads(1, missing_file);
   control->view_manager()->insert("active");
@@ -1090,9 +1187,7 @@ TestCommandEvents::test_save_from_closed_event_during_cleanup() {
     closed_action = {};
     CPPUNIT_ASSERT_EQUAL(2, attempts);
     CPPUNIT_ASSERT(control->core()->download_list()->empty());
-    torrent::DList remaining;
-    torrent::download_list(remaining);
-    CPPUNIT_ASSERT(remaining.empty());
+    CPPUNIT_ASSERT(torrent::runtime::download_manager()->empty());
     session_thread::manager()->set_path("");
   }
 }
@@ -1138,10 +1233,7 @@ TestCommandEvents::test_clear_keeps_downloads_for_handlers() {
 
   control->core()->download_list()->clear();
 
-  torrent::DList remaining;
-  torrent::download_list(remaining);
-
-  CPPUNIT_ASSERT(remaining.empty());
+  CPPUNIT_ASSERT(torrent::runtime::download_manager()->empty());
   CPPUNIT_ASSERT_EQUAL(size_t(5), size);
   CPPUNIT_ASSERT_EQUAL(std::string("d4"), name);
   CPPUNIT_ASSERT(control->core()->download_list()->empty());

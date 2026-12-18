@@ -29,11 +29,13 @@ class TestCommandEvents : public test_fixture {
   CPPUNIT_TEST(test_close_quick_with_erasing_handler);
   CPPUNIT_TEST(test_shutdown_with_erasing_handlers);
   CPPUNIT_TEST(test_close_directly_open_with_erasing_handler);
+  CPPUNIT_TEST(test_opened_event_fires_once);
   CPPUNIT_TEST(test_quick_shutdown_with_erasing_handlers);
   CPPUNIT_TEST(test_ui_command_from_closed_event_during_cleanup);
   CPPUNIT_TEST(test_save_from_closed_event_during_cleanup);
   CPPUNIT_TEST(test_clear_refuses_erasing_handlers);
   CPPUNIT_TEST(test_clear_keeps_downloads_for_handlers);
+  CPPUNIT_TEST(test_erase_keeps_lifetime_during_view_callback);
   CPPUNIT_TEST(test_clear_closes_the_rest_after_failed_close);
   CPPUNIT_TEST(test_quick_shutdown_closes_open_download);
   CPPUNIT_TEST(test_hashing_pass_stops_after_view_change);
@@ -57,6 +59,8 @@ class TestCommandEvents : public test_fixture {
   CPPUNIT_TEST(test_stop_removes_queued_hash_check);
   CPPUNIT_TEST(test_load_resume_progress);
   CPPUNIT_TEST(test_session_load_resume_progress);
+  CPPUNIT_TEST(test_load_reports_failing_inserted_new);
+  CPPUNIT_TEST(test_load_with_erasing_and_failing_inserted_new);
 
   CPPUNIT_TEST_SUITE_END();
 
@@ -87,11 +91,13 @@ public:
   void test_close_quick_with_erasing_handler();
   void test_shutdown_with_erasing_handlers();
   void test_close_directly_open_with_erasing_handler();
+  void test_opened_event_fires_once();
   void test_quick_shutdown_with_erasing_handlers();
   void test_ui_command_from_closed_event_during_cleanup();
   void test_save_from_closed_event_during_cleanup();
   void test_clear_refuses_erasing_handlers();
   void test_clear_keeps_downloads_for_handlers();
+  void test_erase_keeps_lifetime_during_view_callback();
   void test_clear_closes_the_rest_after_failed_close();
   void test_quick_shutdown_closes_open_download();
   void test_hashing_pass_stops_after_view_change();
@@ -114,4 +120,6 @@ public:
   void test_stop_removes_queued_hash_check();
   void test_load_resume_progress();
   void test_session_load_resume_progress();
+  void test_load_reports_failing_inserted_new();
+  void test_load_with_erasing_and_failing_inserted_new();
 };

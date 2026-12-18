@@ -5,13 +5,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <sstream>
-#include <torrent/download.h>
+#include <torrent/download/download.h>
 #include <torrent/download_info.h>
 #include <torrent/exceptions.h>
 #include <torrent/hash_string.h>
 #include <torrent/object.h>
 #include <torrent/object_stream.h>
+#include <torrent/runtime/download_manager.h>
 #include <torrent/torrent.h>
 #include <vector>
 
@@ -42,7 +44,7 @@ new_download(const std::string& name) {
   // DownloadFactory gives every download one; the native erase reads it.
   object->insert_key("rtorrent", torrent::Object::create_map()).insert_key("incarnation", core::fresh_incarnation());
 
-  return new core::Download(torrent::download_add(object, 0));
+  return new core::Download(torrent::runtime::download_manager()->add_new(std::unique_ptr<torrent::Object>(object), 0));
 }
 
 static core::Download*
@@ -170,6 +172,41 @@ TestDownloadList::test_insert_duplicate() {
 }
 
 void
+TestDownloadList::test_lifetime_follows_manager_removal() {
+  std::unique_ptr<core::Download> download(new_download("test_download_lifetime"));
+  auto handle          = *download->download();
+  auto lifetime        = download->lifetime();
+  auto handle_lifetime = handle.lifetime();
+
+  CPPUNIT_ASSERT(!lifetime.expired());
+  CPPUNIT_ASSERT(!lifetime.owner_before(handle_lifetime));
+  CPPUNIT_ASSERT(!handle_lifetime.owner_before(lifetime));
+
+  torrent::runtime::download_manager()->remove(handle);
+
+  CPPUNIT_ASSERT(lifetime.expired());
+  CPPUNIT_ASSERT(handle_lifetime.expired());
+}
+
+void
+TestDownloadList::test_lifetime_expires_on_erase_and_clear() {
+  auto retained = *m_list.find_hex(m_hex.c_str());
+  auto lifetime = retained->lifetime();
+
+  CPPUNIT_ASSERT(!lifetime.expired());
+  m_list.erase_ptr(retained.get());
+  CPPUNIT_ASSERT(lifetime.expired());
+
+  auto* download = insert_download(&m_list, "test_download_clear_lifetime");
+  retained = *m_list.find(download->info()->hash());
+  lifetime = retained->lifetime();
+
+  CPPUNIT_ASSERT(!lifetime.expired());
+  m_list.clear();
+  CPPUNIT_ASSERT(lifetime.expired());
+}
+
+void
 TestDownloadList::test_meta_download_session() {
   torrent::Object object = torrent::Object::create_map();
   auto& info = object.insert_key("info", torrent::Object::create_map());
@@ -181,7 +218,7 @@ TestDownloadList::test_meta_download_session() {
   auto download = m_list.create(new torrent::Object(object), 0, false, true);
   CPPUNIT_ASSERT(download != nullptr);
   CPPUNIT_ASSERT(download->info()->is_meta_download());
-  torrent::download_remove(*download->download());
+  torrent::runtime::download_manager()->remove(*download->download());
   delete download;
 
   std::stringstream external;
@@ -193,6 +230,6 @@ TestDownloadList::test_meta_download_session() {
   download = m_list.create(&session, 0, false, true);
   CPPUNIT_ASSERT(download != nullptr);
   CPPUNIT_ASSERT(download->info()->is_meta_download());
-  torrent::download_remove(*download->download());
+  torrent::runtime::download_manager()->remove(*download->download());
   delete download;
 }
