@@ -3278,6 +3278,39 @@ def pause_kept(daemon):
     owner_restored(daemon, job, completed=True)
 
 
+def release_erased_owner(daemon):
+    # No original claim protects a committed v1 owner, so a handler of the
+    # release's own start may erase it: the release refuses, the daemon lives.
+    name = 'release-erased'
+    (daemon.directory / 'dl' / name).write_bytes(b'xxxxxxxx')
+    h = daemon.fixture(name)
+    daemon.wait(lambda: daemon.call('d.complete', h) == 1 and daemon.call('d.is_hash_checked', h) == 1,
+                'source hash check complete')
+    daemon.call('d.stop', h)
+    daemon.call('d.close', h)
+    local = daemon.call('d.local_id', h)
+    marker = 'v1:original:1:' + local + ':' + 'c' * 64
+    for key in ('retrackers-recovery', 'retrackers-recovery-ack'):
+        daemon.call('d.custom.set', h, key, marker)
+    raw = encode({'announce': 'http://retracker.invalid/announce', 'info': fixture_info(name)})
+    (daemon.directory / ('candidate-' + name + '.torrent')).write_bytes(raw)
+    tx = 'd' * 32
+    daemon.call('d.retrackers.capture_erase', h, local, marker, h, tx, hashlib.sha256(raw).hexdigest())
+    daemon.call('load.normal', '', '/data/candidate-' + name + '.torrent',
+                'd.custom.set=retrackers-recovery,v1:candidate-claim:' + tx,
+                'd.retrackers.apply=' + h + ',' + local + ',' + tx,
+                'd.custom.set=retrackers-recovery,v1:candidate-ready:' + tx,
+                'd.custom.set=retrackers-recovery-ack,v1:candidate-ready:' + tx)
+    daemon.wait(lambda: daemon.call('d.hash', h) == h, 'candidate load')
+    candidate = daemon.call('d.incarnation', h)
+    assert daemon.call('d.retrackers.commit', h, h, local, tx) == 'committed'
+    daemon.call('method.set_key', '', 'event.download.hash_queued', 'release_erase', 'd.erase=')
+    expect_fault(lambda: daemon.call('d.retrackers.release_committed', h, tx, candidate), 'RR release owner was erased during its start.')
+    daemon.call('method.set_key', '', 'event.download.hash_queued', 'release_erase')
+    assert h not in [row[0] for row in daemon.call('d.multicall2', '', 'main', 'd.hash=')]
+    daemon.stop()
+
+
 def erase_retire_batch(daemon):
     # Erases queue their tombstones for one batch a few seconds later instead
     # of three directory syncs each. A clean shutdown runs a pending batch; a
@@ -4083,7 +4116,8 @@ CASES.update({'rename-publication': rename_fallback, 'rename-einval': rename_fal
               'capture-stop-candidate': lambda daemon: capture_phase(daemon, 'candidate', stop=True),
               'capture-stop-committed': lambda daemon: capture_phase(daemon, 'committed', stop=True),
               'retry-cleared-dequeue': retry_cleared_dequeue,
-              'pause-kept': pause_kept, 'samehash-resume': samehash_resume,
+              'pause-kept': pause_kept, 'release-erased-owner': release_erased_owner,
+              'samehash-resume': samehash_resume,
               'samehash-resume-elsewhere': samehash_resume_elsewhere,
               'immediate-shutdown': immediate_shutdown,
               'move-no-adopter': move_no_adopter,
@@ -4192,7 +4226,7 @@ def move_replay_callback(daemon, action):
     other_job = 'b' * 32
     other = daemon.fixture('move-replay-other', start=False)
     other_receipt = call('d.stop_close_claim', other, other_job)
-    running = action in ('start', 'stop')
+    running = action in ('start', 'stop', 'directory')
     h = daemon.fixture('move-replay-owner', start=running)
     if running:
         daemon.wait(lambda: call('d.is_active', h) == 1, 'active before Move')
@@ -4242,6 +4276,19 @@ def move_replay_callback(daemon, action):
         call('method.set_key', '', 'event.download.' + event, 'move_stop')
         assert call('d.replay_stop_close_claim', h, job) == 0
         assert state() == [0, 0, 0]
+    elif action == 'directory':
+        # A handler that moves the root during the restore gets no DONE for
+        # another root; the next replay puts the download back at the claimed one.
+        root = call('d.directory', h)
+        call('method.set_key', '', 'event.download.hash_queued', 'move_dir', 'd.directory.set=/data/dl/elsewhere/')
+        expect_fault(lambda: call('d.start_if_stop_close_claim', h, token), 'stop claim: terminal replay found a different path')
+        call('method.set_key', '', 'event.download.hash_queued', 'move_dir')
+        assert call('d.directory', h).startswith('/data/dl/elsewhere')
+        assert phase() == 'terminal|S|' + receipt
+        assert call('d.replay_stop_close_claim', h, job) == 1
+        assert phase() == 'done|S|' + receipt
+        assert call('d.directory', h) == root
+        daemon.wait(lambda: state() == [1, 1, 1], 'running at the claimed root')
     else:
         victim = other if action.startswith('other') else h
         nested = 'd.open=' if action == 'other-open' else 'd.erase='
@@ -4268,7 +4315,8 @@ def move_replay_callback(daemon, action):
 
 
 CASES.update({'move-replay-' + action: lambda daemon, action=action: move_replay_callback(daemon, action)
-              for action in ('other', 'other-open', 'erase', 'start', 'stop', 'close', 'done', 'erasedata')})
+              for action in ('other', 'other-open', 'erase', 'start', 'stop', 'close', 'done', 'erasedata',
+                             'directory')})
 
 
 def directory_default_explicit(daemon):

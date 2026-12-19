@@ -2925,12 +2925,16 @@ torrent::Object rr_release_owner(core::Download* owner,
           rpc::call_command_string("d.local_id", rpc::make_target(owner)), current);
       const std::string prior_release_start = rr_native_release_start_hash;
       if (v2) rr_native_release_start_hash = owner_hash;
+      // No original claim protects a committed v1 owner from a start handler's erase.
+      const auto lifetime = owner->lifetime();
       torrent::Object started;
       try {
         started = rpc::call_command("d.start_if_stop_generation", token,
                                     rpc::make_target(owner));
       } catch (...) { rr_native_release_start_hash = prior_release_start; throw; }
       rr_native_release_start_hash = prior_release_start;
+      if (lifetime.expired())
+        throw torrent::input_error("RR release owner was erased during its start.");
       if (started.as_value() != 1)
         throw torrent::input_error("RR release owner start CAS failed.");
     }
@@ -4339,6 +4343,9 @@ replay_stop_close_terminal(core::Download* download, const std::string& job) {
     if (claim.mode == 'O' && current && !download->is_open())
       throw torrent::input_error("stop claim: terminal open did not restore open state");
   }
+  // A handler may move the root during the restore; the next replay sets claim.path again.
+  if (download->file_list()->root_dir() != claim.path)
+    throw torrent::input_error("stop claim: terminal replay found a different path");
   session_thread::manager()->save_full_download_durable(download);
   stop_intent::publish_done(download, claim);
   return current && (claim.mode == 'S' || claim.mode == 'O') ? 1 : 0;
