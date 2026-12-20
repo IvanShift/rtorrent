@@ -4,6 +4,7 @@
 #include <functional>
 #include <torrent/download/download.h>
 #include <torrent/exceptions.h>
+#include <torrent/system/callbacks.h>
 
 #include "control.h"
 #include "download.h"
@@ -151,7 +152,7 @@ View::check_unlocked() {
 
 void
 View::emit_changed() {
-  torrent::this_thread::scheduler()->update_wait_for(&m_delay_changed, 0ms);
+  torrent::main_thread::ensure_callback(m_callback_changed, [this] { emit_changed_now(); });
 }
 
 void
@@ -161,11 +162,12 @@ View::emit_changed_now() {
 }
 
 View::~View() {
+  torrent::main_thread::cancel_callback(m_callback_changed);
+
   if (m_name.empty())
     return;
 
   clear_filter_on();
-  torrent::this_thread::scheduler()->erase(&m_delay_changed);
 }
 
 void
@@ -184,8 +186,6 @@ View::initialize(const std::string& name) {
 
   m_size  = base_type::size();
   m_focus = 0;
-
-  m_delay_changed.slot() = [this]() { emit_changed_now(); };
 }
 
 void

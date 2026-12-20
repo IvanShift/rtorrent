@@ -13,6 +13,7 @@ class TestView : public test_fixture {
   CPPUNIT_TEST(test_held_insertion_defers_view_events);
   CPPUNIT_TEST(test_insert_stops_at_erased_download);
   CPPUNIT_TEST(test_multicall_skips_moved_entries);
+  CPPUNIT_TEST(test_changed_callback_coalesces_and_is_cancelled);
 
   CPPUNIT_TEST_SUITE_END();
 
@@ -30,4 +31,5 @@ public:
   void test_held_insertion_defers_view_events();
   void test_insert_stops_at_erased_download();
   void test_multicall_skips_moved_entries();
+  void test_changed_callback_coalesces_and_is_cancelled();
 };

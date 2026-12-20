@@ -64,6 +64,7 @@ Manager::Manager()
   m_download_list     = std::make_unique<DownloadList>();
   m_file_status_cache = std::make_unique<FileStatusCache>();
   m_http_queue        = std::make_unique<HttpQueue>();
+  m_task_hashing_changed.slot() = [this] { receive_hashing_changed(); };
 
   torrent::Throttle* unthrottled = torrent::Throttle::create_throttle();
   unthrottled->set_max_rate(0);
@@ -74,6 +75,7 @@ Manager::Manager()
 }
 
 Manager::~Manager() {
+  torrent::this_thread::scheduler()->erase(&m_task_hashing_changed);
   torrent::Throttle::destroy_throttle(m_throttles["NULL"].first);
 }
 
@@ -97,7 +99,9 @@ Manager::set_hashing_view(View* v) {
     throw torrent::internal_error("Manager::set_hashing_view(...) received nullptr or is already set.");
 
   m_hashingView = v;
-  m_hashingView->signal_changed().push_back(std::bind(&Manager::receive_hashing_changed, this));
+  m_hashingView->signal_changed().push_back([this] {
+      torrent::this_thread::scheduler()->update_wait_for(&m_task_hashing_changed, 0ms);
+    });
 }
 
 ThrottlePair
@@ -162,6 +166,7 @@ Manager::cleanup() {
   torrent::this_thread::scheduler()->erase(&m_task_startup_record);
 
   m_download_list->clear();
+  torrent::this_thread::scheduler()->erase(&m_task_hashing_changed);
 
   // Views hold the last download handles, release them before the library.
   control->view_manager()->clear();
