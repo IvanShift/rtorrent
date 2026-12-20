@@ -103,7 +103,7 @@ private:
   View*               m_hashingView{};
   torrent::system::SchedulerEntry m_task_hashing_changed;
 
-  // Fork-only: the next-pass continuation of a start-up walk (pieces.hash.slice_yield) and the
+  // Fork-only: the next-pass continuation of a start-up walk (pieces.hash.slice_ms) and the
   // one startup-load record per process (doc/manual/startup-hashing.md).
   friend class ::TestCommandEvents;
 

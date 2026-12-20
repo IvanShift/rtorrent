@@ -205,7 +205,7 @@ private:
 };
 
 // The verified session directory of one pass of the main thread. Session load
-// runs one task per torrent in a single scheduler pass, and every sidecar probe
+// runs its torrent loads as one batch of callbacks, and every sidecar probe
 // used to walk the ancestors again. The owner walks once per pass, hands out
 // private reopened copies of the pinned descriptor and keeps, for each private
 // sidecar directory a reader asked for, its attested descriptor or the fact

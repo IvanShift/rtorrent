@@ -549,6 +549,74 @@ def stale_counter(daemon):
     assert daemon.call('d.state', hash_) == 1
 
 
+def hash_done_unsafe_path(daemon):
+    # The hash_done() of a started download finds the session path, the
+    # retrackers journal or a stop claim unsafe. The refusal is visible, and a
+    # start after the repair retires it.
+    ancestor = move_session_below_ancestor(daemon)
+    daemon.start()
+    names = ('rehashed', 'journaled', 'claimed', 'neighbour')
+    for name in names:
+        (daemon.directory / 'dl' / name).write_bytes(b'xxxxxxxx')
+    hash_, journaled, claimed, neighbour = (daemon.fixture(name) for name in names)
+    journal = daemon.session / '.retrackers-migration'
+    journal.mkdir(mode=0o700, exist_ok=True)
+    claim = daemon.session / '.rutorrent-stop-intents' / (claimed + '.claim')
+    claim.parent.mkdir(mode=0o700, exist_ok=True)
+
+    def refuse_then_repair(target, hook, damage, repair, reason):
+        daemon.wait(lambda: daemon.call('d.is_active', target) == daemon.call('d.is_active', neighbour) == 1, 'started')
+        # The hook holds the main thread after the hashing walk has admitted the
+        # download, so only its later hash_done() sees the damage.
+        daemon.call('method.set_key', '', 'event.download.opened', 'hold', blocking_hook(daemon, hook))
+        daemon.call('d.check_hash', target)
+        wait_file(daemon, hook + '-held')
+        damage()
+        (daemon.directory / (hook + '-go')).touch()
+        daemon.wait(lambda: reason in daemon.call('d.message', target), 'visible hash_done refusal')
+        log = (daemon.directory / 'native.log').read_text().splitlines()
+        assert any('could not resume download : ' in line and reason in line for line in log), 'not logged as a failed start'
+        assert daemon.call('d.is_active', target) == 0
+        assert daemon.call('d.is_active', neighbour) == 1
+        repair()
+        daemon.call('method.set_key', '', 'event.download.opened', 'hold')
+        daemon.call('d.resume', target)
+        daemon.wait(lambda: daemon.call('d.is_active', target) == 1, 'resume after the repair')
+        assert daemon.call('d.message', target) == '', 'the refusal outlived the repair'
+
+    refuse_then_repair(hash_, 'rehash', lambda: ancestor.chmod(0o777), lambda: ancestor.chmod(0o755),
+                       '/data/ancestor')
+    refuse_then_repair(journaled, 'journal', lambda: journal.chmod(0o755), lambda: journal.chmod(0o700),
+                       'RR migration journal directory has unsafe ownership or mode')
+    refuse_then_repair(claimed, 'claim', lambda: claim.write_bytes(bytes(50)), claim.unlink,
+                       'unsafe stop claim file')
+
+
+def start_preflight(daemon):
+    # d.start, d.try_start and d.resume share one preflight: each refuses with
+    # a fault, and starts nothing, while the retrackers journal cannot be read
+    # or a Stop claim holds the download.
+    hash_ = daemon.fixture('start-preflight', start=False)
+    journal = daemon.session / '.retrackers-migration'
+    journal.mkdir(mode=0o700, exist_ok=True)
+
+    def refused(reason):
+        for method in ('d.start', 'd.try_start', 'd.resume'):
+            expect_fault(lambda: daemon.call(method, hash_), reason)
+            assert [daemon.call(m, hash_) for m in ('d.state', 'd.is_active', 'd.message')] == [0, 0, '']
+
+    journal.chmod(0o755)
+    refused('RR migration journal directory has unsafe ownership or mode')
+    journal.chmod(0o700)
+    job = 'e' * 32
+    claim = daemon.call('d.stop_close_claim', hash_, job).split('|')[0]
+    refused('stop claim: download is reserved for a file operation')
+    assert daemon.call('d.release_stop_close_claim', hash_, claim) == 1
+    assert daemon.call('d.ack_stop_close_claim', hash_, job) == 1
+    daemon.call('d.start', hash_)
+    daemon.wait(lambda: daemon.call('d.is_active', hash_) == 1, 'start after the repair')
+
+
 def unsafe_async_path(daemon):
     daemon.stop()
     ancestor = daemon.directory / 'ancestor'
@@ -620,11 +688,13 @@ def move_session_below_ancestor(daemon):
 
 
 def pass_external_writer(daemon):
-    # The SB-09 image gate inside one pass: a scheduled command reads the stop
-    # intents of every download, then holds the main thread while a writer
-    # outside the daemon (same UID) records the stop counter of an erased hash,
-    # then loads that hash in the same pass. The load must take the recorded
-    # generation, so the torrent still runs after a restart.
+    # The SB-09 image gate: a scheduled command reads the stop intents of every
+    # download, then holds the main thread while a writer outside the daemon
+    # (same UID) records the stop counter of an erased hash, then loads that
+    # hash. The load runs as main-thread callbacks after the pass of the
+    # scheduled command ended, and must take the recorded generation, so the
+    # torrent still runs after a restart. Readers inside one held pass are
+    # TestSessionPath::test_readers_see_new_names.
     hash_ = daemon.fixture('pass-writer')
     daemon.fixture('pass-writer-unrelated')
     (daemon.directory / 'pass-reload.torrent').write_bytes((daemon.directory / 'pass-writer.torrent').read_bytes())
@@ -641,7 +711,7 @@ def pass_external_writer(daemon):
     journal.write_bytes(b'0000000000000008\n')
     journal.chmod(0o600)
     (daemon.directory / 'writer-go').touch()
-    daemon.wait(lambda: daemon.call('d.hash', hash_) == hash_, 'same-pass reload')
+    daemon.wait(lambda: daemon.call('d.hash', hash_) == hash_, 'reload after the held pass')
     daemon.call('session.save')
     saved = daemon.session / (hash_ + '.torrent.rtorrent')
     daemon.wait(lambda: b'15:stop_generation' in saved.read_bytes(), 'session save')
@@ -3483,8 +3553,8 @@ CAPSULE_SUFFIXES = ('.rollback.torrent', '.rollback.torrent.rtorrent',
 
 def stale_capsule_temp(daemon):
     # A killed publisher leaves unpublished ".<name>.tmp.<pid>[.<n>]" files.
-    # A restarted daemon reuses the PID (PID 1 here): startup removes our own
-    # temporaries and a later capture never collides with such a name.
+    # Startup removes our own temporaries whatever PID wrote them, and a later
+    # capture never collides with such a name of the current PID.
     journal = daemon.session / '.retrackers-migration'
     hash_ = daemon.fixture('stale-capsule-temp')
     enqueue(daemon, hash_)
@@ -3518,7 +3588,6 @@ def stale_capsule_temp(daemon):
                plant(daemon.session, '.' + hash_ + '.other.tmp.1.1')]
     daemon.stop(kill=True)
     daemon.start()
-    assert daemon.call('system.pid') == pid, 'this case needs the same PID after restart'
     survivors = [path.name for path in stale if os.path.lexists(path)]
     assert not survivors, 'unpublished temporaries survived restart: ' + repr(survivors)
     lost = [path.name for path in unsafe + foreign if not os.path.lexists(path)]
@@ -3527,6 +3596,7 @@ def stale_capsule_temp(daemon):
     assert 'RR migration startup kept 6 temporary-named entries' in log, log[-2000:]
     assert unsafe[3].stat().st_nlink == 2 and unsafe[4].stat().st_uid == 1001
     # A crash in this same process lifetime leaves names with the current PID.
+    pid = daemon.call('system.pid')
     local, marker, tx, incarnation, queue = enqueue(daemon, hash_)
     names = ['.' + hash_ + suffix + '.tmp.' + str(pid) + ('.' + str(n) if n else '')
              for suffix in CAPSULE_SUFFIXES for n in range(0, 65)]
@@ -4073,7 +4143,9 @@ CASES = {'erasedata-finished-deferred': lambda d: erasedata_finished_deferred(d,
          'metadata-start': metadata_start, 'metadata-restart': metadata_restart,
          'metadata-marker-refusal': metadata_marker_refusal,
          'stale-counter': stale_counter,
-         'unsafe-async-path': unsafe_async_path, 'erase-guard-preflight': erase_guard_preflight,
+         'unsafe-async-path': unsafe_async_path, 'hash-done-unsafe-path': hash_done_unsafe_path,
+         'start-preflight': start_preflight,
+         'erase-guard-preflight': erase_guard_preflight,
          # One verified session directory per pass (session_path.h).
          'pass-external-writer': pass_external_writer, 'pass-rpc-boundary': pass_rpc_boundary,
          'pass-iteration-boundary': pass_iteration_boundary,
@@ -4399,9 +4471,9 @@ def inserted_new_failure_keeps_download(daemon):
 
 
 def inserted_new_save_follows_handlers(daemon):
-    # The session save runs after every inserted_new handler: a value one sets
-    # survives a crash right after the load. A download a handler erases is
-    # not saved back into the session.
+    # The session save snapshots a download after every inserted_new handler:
+    # a value one sets survives a crash once that save is written. A download
+    # a handler erases is not saved back into the session.
     daemon.call('method.set_key', '', 'event.download.inserted_new', 'j9_custom', 'd.custom.set=j9,kept')
     kept = daemon.fixture('handler-custom')
     daemon.call('method.set_key', '', 'event.download.inserted_new', 'j9_custom')
@@ -4412,6 +4484,10 @@ def inserted_new_save_follows_handlers(daemon):
     daemon.call('load.start', '', '/data/handler-erased.torrent')
     daemon.wait(lambda: erased not in daemon.call('download_list', ''), 'handler erased its download')
     daemon.call('method.set_key', '', 'event.download.inserted_new', 'j9_erase')
+    # The save is asynchronous; only its order is promised, so kill after it.
+    saved = daemon.session / (kept + '.torrent.rtorrent')
+    daemon.wait(lambda: saved.exists() and b'2:j94:kept' in saved.read_bytes() and
+                not list(daemon.session.glob('*.new')), 'handler value saved')
     daemon.stop(kill=True)
     daemon.start()
     listed = daemon.call('download_list', '')
@@ -4492,12 +4568,12 @@ def startup_mtime_resume(daemon):
     daemon.call('d.start', hash_)
     daemon.wait(lambda: daemon.call('d.is_active', hash_) == 1, 'start after a full check')
     log = (daemon.directory / 'native.log').read_text()
-    checked = log.rindex('hash_torrent : completed')
-    assert 'quick:0' in log[log.rindex('hash_torrent : start'):checked], log[-2000:]
+    checked = log.rindex('hash_checker : completed')
+    assert 'quick:0' in log[log.rindex('hash_checker : start'):checked], log[-2000:]
     assert 'resume_save : file[1]' in log[checked:log.index('download : starting', checked)], log[checked:]
     restart_clean(daemon)
     daemon.wait(lambda: daemon.call('d.is_active', hash_) == 1, 'start after the restart')
-    checks = [line for line in (daemon.directory / 'native.log').read_text().splitlines() if 'hash_torrent : start' in line]
+    checks = [line for line in (daemon.directory / 'native.log').read_text().splitlines() if 'hash_checker : start' in line]
     assert checks and all('quick:1' in line for line in checks), checks
 
 
@@ -4514,29 +4590,24 @@ def startup_skip_switch(daemon):
 
 
 def startup_slices(daemon, yield_):
-    # Each open takes longer than the 100 ms budget, so every walk opens one download. With
-    # slice_yield=0 the load runs in one scheduler pass and no RPC answer sees it half done;
-    # with 1 the RPC answers between walks do.
-    hashes = [payload_torrent(daemon, 'slice-%d' % i, {'f0': bytes([65 + i]) * 1000}) for i in range(6)]
-    daemon.stop()
-    with open(daemon.directory / 'test.rc', 'a') as rc:
-        rc.write('method.set_key=event.download.opened,slow,"execute.throw=sleep,0.15"\n')
-        rc.write('pieces.hash.slice_yield.set=%d\n' % yield_)
-    daemon.start()
+    # Each open takes longer than the 100 ms budget, so every walk opens one download. RPC answers
+    # between walks see the load half done with either slice_yield: hash_done() and view changes
+    # are main-thread callbacks, and RPC callbacks run before them.
+    hashes = slow_open_load(daemon, 'slice', 'pieces.hash.slice_yield.set=%d' % yield_)
     seen = []
     while not startup_records(daemon):
         rows = daemon.call('d.multicall2', '', 'main', 'd.is_active=')
         seen.append(sum(row[0] for row in rows) if len(rows) == len(hashes) else None)
     partial = [count for count in seen if count is not None and count < len(hashes)]
-    assert bool(partial) == bool(yield_), seen
+    assert partial, seen
     record = startup_records(daemon)[0]
     assert ' downloads=6 slices=6 ' in record and int(record.split('total_ms=')[1].split()[0]) >= 900, record
 
 
 def startup_slices_guard(daemon):
     # The budget ends a walk only after it quick-checked a download: when the first download of the
-    # walk goes to a full check and its open spends the budget, the walk still opens and starts the
-    # quick-checked downloads behind it in the same pass, before that full check ends.
+    # walk goes to a full check and its open spends the budget, the walk still opens the download
+    # behind it. Every open spends the budget, so the four downloads take three walks.
     big = bytes(64 << 20)
     for i in range(4):
         payload_torrent(daemon, 'guard-%d' % i, {'f0': bytes([65 + i]) * 1000, 'f1': big})
@@ -4548,9 +4619,8 @@ def startup_slices_guard(daemon):
     with open(daemon.directory / 'test.rc', 'a') as rc:
         rc.write('method.set_key=event.download.opened,slow,"execute.throw=sleep,0.15"\n')
     daemon.start()
-    rows = daemon.call('d.multicall2', '', 'main', 'd.name=', 'd.is_active=', 'd.is_hash_checking=')
-    assert [row[1:] for row in rows if row[0] == first] == [[0, 1]], rows
-    assert all(row[1] == 1 for row in rows if row[0] != first), rows
+    daemon.wait(lambda: startup_records(daemon), 'startup-load record')
+    assert ' downloads=4 slices=3 ' in startup_records(daemon)[0], startup_records(daemon)
 
 
 def startup_record_shutdown(daemon):
@@ -4749,7 +4819,7 @@ CASES.update({'startup-load-record': startup_load_record,
               'startup-preopened-record': startup_preopened_record,
               'startup-mtime-resume': startup_mtime_resume,
               'startup-skip-switch': startup_skip_switch,
-              'startup-slices-same-pass': lambda daemon: startup_slices(daemon, 0),
+              'startup-slices-no-yield': lambda daemon: startup_slices(daemon, 0),
               'startup-slices-yield': lambda daemon: startup_slices(daemon, 1),
               'startup-slices-guard': startup_slices_guard,
               'startup-record-shutdown': startup_record_shutdown,
@@ -4807,6 +4877,104 @@ def a5_max_not_last(daemon):
 
 CASES.update({'a5-stopped-record': a5_stopped_record, 'a5-first-walk-bound': a5_first_walk_bound,
               'a5-max-not-last': a5_max_not_last})
+
+
+# libtorrent delivers hash_done() through a main-thread callback and RPC callbacks run first, so an
+# RPC answer can find a download whose quick check passed and whose hash_done() is still pending.
+# A command on it there must not stall the load: the walk goes on to the others.
+WINDOW = 'and={d.is_open=,d.is_hash_checking=,not=$d.is_active=}'
+
+
+def slow_open_load(daemon, name, *lines):
+    hashes = [payload_torrent(daemon, '%s-%d' % (name, i), {'f0': bytes([65 + i]) * 1000}) for i in range(6)]
+    daemon.stop()
+    with open(daemon.directory / 'test.rc', 'a') as rc:
+        rc.write('method.set_key=event.download.opened,slow,"execute.throw=sleep,0.15"\n')
+        rc.write(''.join(line + '\n' for line in lines))
+    daemon.start()
+    return hashes
+
+
+def window_act(daemon, *commands):
+    hit = []
+    while not hit and not startup_records(daemon):
+        hit = daemon.call('d.multicall.filtered', '', 'main', WINDOW, 'd.hash=', *commands)
+    assert hit, 'no answer saw a passed quick check waiting for hash_done()'
+    daemon.wait(lambda: startup_records(daemon), 'startup-load record')
+    return hit[0][0]
+
+
+def window_neighbours(daemon, hashes, target):
+    others = [h for h in hashes if h != target]
+    daemon.wait(lambda: all(daemon.call('d.is_active', h) == 1 for h in others), 'neighbours started')
+    assert daemon.call('system.pid') > 0
+    print('PROBE window', target, startup_records(daemon)[0], flush=True)
+
+
+def window_erase(daemon):
+    hashes = slow_open_load(daemon, 'werase')
+    target = window_act(daemon, 'd.erase=')
+    window_neighbours(daemon, hashes, target)
+    assert target not in daemon.call('download_list', '')
+    for command in ('d.start', 'd.check_hash', 'd.erase'):
+        try:
+            daemon.call(command, target)
+            raise AssertionError(command + ' accepted an erased download')
+        except xmlrpc.client.Fault as fault:
+            print('PROBE stale', command, fault.faultCode, fault.faultString, flush=True)
+
+
+def window_stop(daemon):
+    hashes = slow_open_load(daemon, 'wstop')
+    target = window_act(daemon, 'd.stop=')
+    window_neighbours(daemon, hashes, target)
+    assert [daemon.call('d.state', target), daemon.call('d.is_active', target)] == [0, 0]
+    daemon.call('d.start', target)
+    daemon.wait(lambda: daemon.call('d.is_active', target) == 1, 'start after the stop')
+
+
+def window_close(daemon):
+    hashes = slow_open_load(daemon, 'wclose')
+    target = window_act(daemon, 'd.stop=', 'd.close=')
+    window_neighbours(daemon, hashes, target)
+    daemon.call('d.start', target)
+    daemon.wait(lambda: daemon.call('d.is_active', target) == 1, 'start after the close')
+
+
+def window_check_hash(daemon):
+    # d.check_hash there is ignored as on a download being checked: d.hashing is still initial, so
+    # DownloadList::check_hash() leaves it, and the download starts from its one quick check.
+    hashes = slow_open_load(daemon, 'wcheck', 'log.add_output="storage_events","native"')
+    target = window_act(daemon, 'd.check_hash=')
+    window_neighbours(daemon, hashes, target)
+    daemon.wait(lambda: daemon.call('d.is_active', target) == 1, 'start after the ignored check')
+    log = (daemon.directory / 'native.log').read_text(errors='replace')
+    checks = [line for line in log.splitlines() if 'hash_checker : start' in line and target in line.upper()]
+    assert len(checks) == 1 and 'quick:1' in checks[0], checks
+
+
+def window_hash_done_erase(daemon):
+    hashes = slow_open_load(daemon, 'whd', 'method.set_key=event.download.hash_done,erase,"branch=\\"equal=d.name=,cat=whd-2\\",d.erase="')
+    victim = hashes[2]
+    daemon.wait(lambda: startup_records(daemon), 'startup-load record')
+    daemon.wait(lambda: victim not in daemon.call('download_list', ''), 'hash_done handler erased')
+    window_neighbours(daemon, hashes, victim)
+
+
+def window_close_files(daemon, command):
+    # d.close.directly and a directory set close the files through DownloadList::close_files(): the
+    # pending hash_done() is dropped and the hashing view does not change. With slice_yield=0 the
+    # stopped walk schedules its own continuation, which reopens the download and reaches the others.
+    hashes = slow_open_load(daemon, 'wfiles')
+    target = window_act(daemon, command)
+    window_neighbours(daemon, hashes, target)
+    daemon.wait(lambda: daemon.call('d.is_active', target) == 1, 'start after the walk reopened it')
+
+
+CASES.update({'window-erase': window_erase, 'window-stop': window_stop, 'window-close': window_close,
+              'window-check-hash': window_check_hash, 'window-hash-done-erase': window_hash_done_erase,
+              'window-close-directly': lambda daemon: window_close_files(daemon, 'd.close.directly='),
+              'window-directory-base-set': lambda daemon: window_close_files(daemon, 'd.directory_base.set=$d.directory_base=')})
 
 
 assert set(CUTS) <= set(CASES), set(CUTS) - set(CASES)

@@ -7,12 +7,12 @@ They tune the walk that opens and quick-checks session downloads after a restart
 
 | Command | Default | Meaning |
 | --- | --- | --- |
-| `pieces.hash.slice_ms` | `100` | Time budget of one walk over the hashing view, in milliseconds. After the budget the walk stops, with `slice_yield=0` once a download it quick-checked waits for its `hash_done()`, with `1` once it opened a closed download; it continues as `pieces.hash.slice_yield` says. Values are clamped to `0..60000`; `0` removes the walk budget; with `slice_yield=1` it also processes pending interrupt callbacks between downloads. |
-| `pieces.hash.slice_yield` | `0` | `0`: the last `hash_done()` of the stopped walk starts the next walk in the same scheduler pass, so no RPC is answered during the load. `1`: the next walk runs in the next pass, so RPC is answered between walks, while downloads that were not reached yet still read as closed. |
+| `pieces.hash.slice_ms` | `100` | Time budget of one walk over the hashing view, in milliseconds. After the budget the walk stops, with `slice_yield=0` once a download it quick-checked waits for its `hash_done()`, with `1` once it opened a closed download, and schedules the next walk for the next scheduler pass. Values are clamped to `0..60000`; `0` removes the walk budget; with `slice_yield=1` it also processes pending interrupt callbacks between downloads. |
+| `pieces.hash.slice_yield` | `0` | Picks when the budget stops a walk (see `pieces.hash.slice_ms`) and, with `slice_ms=0`, whether a walk processes pending interrupt callbacks, RPC calls among them, between downloads. With either value RPC is answered between walks and before the first one, while downloads that were not reached yet still read as closed: libtorrent delivers `hash_done()` and rTorrent its view changes and session loads through main-thread callbacks, and RPC callbacks run before them. |
 | `pieces.hash.skip_unchanged_save` | `1` | After a passing quick check, skip the resume save when `resume_progress_unchanged()` finds the bitfield and each file's completed count as saved and a real mtime for every file. It does not compare the mtimes: the quick check that just passed did. |
 
 A download is started right after its own walk, so its files are still open when libtorrent's
-`DownloadMain::start()` runs. `hash_done()` passes libtorrent's `start_keep_files` only for a
+`DownloadProtocol::start()` runs. `hash_done()` passes libtorrent's `start_keep_files` only for a
 download whose quick check passed in a walk that found it closed and opened it; libtorrent then
 keeps the open files when `system.files.advise_random` equals `system.files.advise_random.hashing`.
 Every other start reopens the files by path, as upstream does: a full check, a later Start (also of
@@ -35,7 +35,7 @@ the current time, which orders the eviction of open files.
 
 One line per process, written to the `errors` log group (with the image's rc: `/tmp/rtorrent.log`).
 A walk that ends with nothing left to open arms it for the next scheduler pass, so it follows the
-`hash_done()` work of that walk; it waits while a yielded walk is pending. A walk runs in the
+`hash_done()` work of that walk; it waits while the next walk of a stopped walk is pending. A walk runs in the
 first scheduler pass, so the record also comes when the session starts nothing.
 No line is written once a shutdown has begun, and later walks write nothing.
 

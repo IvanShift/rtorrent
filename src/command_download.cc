@@ -4770,6 +4770,15 @@ bool retrackers_migration_cancel_queued_original(core::Download* owner) {
 #include "erasedata_commands.h"
 
 void
+require_start_allowed(core::Download* download) {
+  core::erasedata_lifecycle::require_activity(download);
+  if (retrackers_migration_candidate_activity_held(
+      rpc::call_command_string("d.hash", rpc::make_target(download))))
+    throw torrent::input_error("RR candidate start held until durable release.");
+  stop_intent::require_unleased(download);
+}
+
+void
 initialize_command_download() {
   initialize_erasedata_commands();
   initialize_file_job_commands();
@@ -4919,11 +4928,7 @@ initialize_command_download() {
 
   CMD2_DL("d.start", [](core::Download* download, const torrent::Object&) {
     core::View::check_unlocked();
-    core::erasedata_lifecycle::require_activity(download);
-    if (retrackers_migration_candidate_activity_held(
-        rpc::call_command_string("d.hash", rpc::make_target(download))))
-      throw torrent::input_error("RR candidate start held until durable release.");
-    stop_intent::require_unleased(download);
+    require_start_allowed(download);
     return rpc::parse_command_multiple_std("d.hashing_failed.set=0 ;view.set_visible=started", rpc::make_target(download));
   });
   // Both entry points pass through the same daemon-owned durable intent barrier.
@@ -5049,11 +5054,7 @@ initialize_command_download() {
     return int64_t(1);
   });
   CMD2_DL("d.try_start", [](core::Download* download, const torrent::Object&) {
-    core::erasedata_lifecycle::require_activity(download);
-    if (retrackers_migration_candidate_activity_held(
-        rpc::call_command_string("d.hash", rpc::make_target(download))))
-      throw torrent::input_error("RR candidate start held until durable release.");
-    stop_intent::require_unleased(download);
+    require_start_allowed(download);
     return rpc::parse_command_single(rpc::make_target(download),
       "branch=\"or={d.hashing_failed=,d.ignore_commands=}\",{},{view.set_visible=started}");
   });
@@ -5084,8 +5085,7 @@ initialize_command_download() {
   CMD2_DL         ("d.is_meta",               [](auto* download, auto) { return download->info()->is_meta_download(); });
 
   CMD2_DL_V("d.resume", [](core::Download* download, const torrent::Object&) {
-    core::erasedata_lifecycle::require_activity(download);
-    stop_intent::require_unleased(download);
+    require_start_allowed(download);
     control->core()->download_list()->resume_default(download);
   });
   CMD2_DL_V("d.pause", [](core::Download* download, const torrent::Object&) {

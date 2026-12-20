@@ -637,17 +637,6 @@ DownloadList::resume(Download* download, int flags, bool keep_files) {
   if (resume_failure_reporting)
     throw torrent::input_error("Cannot resume a download while a failed start is reported.");
 
-  if (retrackers_migration_candidate_activity_held(
-      torrent::utils::transform_to_hex_str(download->info()->hash()))) {
-    lt_log_print(torrent::LOG_TORRENT_EVENTS, "RR candidate resume held until durable release");
-    return;
-  }
-  if (!stop_intent::owner_restoring(download) && !stop_intent::terminal_activity_allowed(download) &&
-      !stop_intent::held(download).empty()) {
-    lt_log_print(torrent::LOG_TORRENT_EVENTS, "Stop claim held native resume");
-    return;
-  }
-
   LT_LOG_DOWNLOAD_DEBUG("resuming download : flags:%0x.", flags);
 
   constexpr auto resume_failed_message = "Could not resume download: ";
@@ -655,8 +644,25 @@ DownloadList::resume(Download* download, int flags, bool keep_files) {
   auto           lifetime = download->lifetime();
 
   try {
-    // resume is also called from libtorrent completion callbacks. Public RPC
-    // entry points perform their own throwing preflight before reaching here.
+    // d.start, d.try_start and d.resume fault first when these checks throw;
+    // for other callers, completion callbacks among them, it is a failed start.
+    if (retrackers_migration_candidate_activity_held(
+        torrent::utils::transform_to_hex_str(download->info()->hash()))) {
+      lt_log_print(torrent::LOG_TORRENT_EVENTS, "RR candidate resume held until durable release");
+      return;
+    }
+    if (!stop_intent::owner_restoring(download) && !stop_intent::terminal_activity_allowed(download) &&
+        !stop_intent::held(download).empty()) {
+      lt_log_print(torrent::LOG_TORRENT_EVENTS, "Stop claim held native resume");
+      return;
+    }
+  } catch (torrent::local_error& e) {
+    LT_LOG_DOWNLOAD_EVENTS("could not resume download : %s", e.what());
+    download->set_message(resume_failed_message + std::string(e.what()));
+    return;
+  }
+
+  try {
     // A held erase recovery is a refusal, not a failed start.
     erasedata_lifecycle::require_activity(download);
   } catch (torrent::local_error& e) {

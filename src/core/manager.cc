@@ -76,6 +76,8 @@ Manager::Manager()
 
 Manager::~Manager() {
   torrent::this_thread::scheduler()->erase(&m_task_hashing_changed);
+  torrent::this_thread::scheduler()->erase(&m_task_hashing_slice);
+  torrent::this_thread::scheduler()->erase(&m_task_startup_record);
   torrent::Throttle::destroy_throttle(m_throttles["NULL"].first);
 }
 
@@ -568,9 +570,7 @@ Manager::receive_hashing_changed() {
 
     try {
       if ((yield ? opened : quick) != 0 && budget.count() != 0 && torrent::ext::time_since_epoch() >= walk_begin + budget) {
-        if (yield)
-          torrent::this_thread::scheduler()->wait_for(&m_task_hashing_slice, hashing_slice_delay);
-
+        torrent::this_thread::scheduler()->wait_for(&m_task_hashing_slice, hashing_slice_delay);
         startup_record_walk(walk_begin, opened, false);
         return;
       }

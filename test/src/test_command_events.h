@@ -47,6 +47,7 @@ class TestCommandEvents : public test_fixture {
   CPPUNIT_TEST(test_hashing_pass_stops_after_view_change);
   CPPUNIT_TEST(test_hashing_view_defers_hashing_pass);
   CPPUNIT_TEST(test_destroy_manager_cancels_hashing_pass);
+  CPPUNIT_TEST(test_destroy_manager_cancels_startup_tasks);
   CPPUNIT_TEST(test_hashing_pass_stops_after_reallocated_view);
   CPPUNIT_TEST(test_hashing_pass_survives_hidden_additions_in_opened_handler);
   CPPUNIT_TEST(test_hashing_pass_stops_after_same_size_view_change);
@@ -119,6 +120,7 @@ public:
   void test_hashing_pass_stops_after_view_change();
   void test_hashing_view_defers_hashing_pass();
   void test_destroy_manager_cancels_hashing_pass();
+  void test_destroy_manager_cancels_startup_tasks();
   void test_hashing_pass_stops_after_reallocated_view();
   void test_hashing_pass_survives_hidden_additions_in_opened_handler();
   void test_hashing_pass_stops_after_same_size_view_change();
