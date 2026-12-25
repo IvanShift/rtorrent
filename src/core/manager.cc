@@ -169,6 +169,7 @@ Manager::cleanup() {
 
   m_download_list->clear();
   torrent::this_thread::scheduler()->erase(&m_task_hashing_changed);
+  control->view_manager()->clear();
 
   // Views hold the last download handles, release them before the library.
   control->view_manager()->clear();
