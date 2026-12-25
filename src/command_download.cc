@@ -4318,6 +4318,7 @@ replay_stop_close_terminal(core::Download* download, const std::string& job) {
       if (!download->is_open())
         throw torrent::input_error("stop claim: DONE open replay did not restore open state");
     }
+    stop_intent::retire_replay_hold(download);
     return current && (claim.mode == 'S' || claim.mode == 'O') ? 1 : 0;
   }
   if (current && (claim.mode == 'S' || claim.mode == 'O') && stop_intent::checker_owned(download))
@@ -4348,6 +4349,7 @@ replay_stop_close_terminal(core::Download* download, const std::string& job) {
     throw torrent::input_error("stop claim: terminal replay found a different path");
   session_thread::manager()->save_full_download_durable(download);
   stop_intent::publish_done(download, claim);
+  stop_intent::retire_replay_hold(download);
   return current && (claim.mode == 'S' || claim.mode == 'O') ? 1 : 0;
 }
 
@@ -5343,11 +5345,11 @@ initialize_command_download() {
   CMD2_DL         ("d.directory.realpath.or_empty", [](auto* download, auto)     { return resolve_path(download->file_list()->root_dir()); });
   CMD2_DL         ("d.directory.realpath.or_throw", [](auto* download, auto)     { return resolve_path_or_throw(download->file_list()->root_dir()); });
   CMD2_DL_STRING_V("d.directory.set", [](auto* download, auto arg) {
-    if (!stop_intent::restoring_path()) stop_intent::require_unleased(download);
+    stop_intent::require_unleased(download);
     download->set_directory(arg);
   });
   CMD2_DL_STRING_V("d.directory.base.set", [](auto* download, auto arg) {
-    if (!stop_intent::restoring_path()) stop_intent::require_unleased(download);
+    stop_intent::require_unleased(download);
     download->set_base_directory(arg);
   });
   CMD2_DL_LIST("d.directory.set_if_stop_close_claim", [](core::Download* download, const torrent::Object::list_type& args) {

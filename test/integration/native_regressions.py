@@ -4323,7 +4323,10 @@ def move_replay_callback(daemon, action):
         assert call('d.custom2', h) == ''
         assert state() == [0, 0, 0]
         assert phase() == 'done|O|' + receipt
+        assert call('d.message', h) == ('Stop claim terminal replay held startup: '
+                                        'stop claim: DONE open replay did not restore open state')
         assert call('d.replay_stop_close_claim', h, job) == 0
+        assert call('d.message', h) == ''
     elif action == 'erasedata':
         # The restoring owner may open its target, not start an erase of it.
         values = erasedata_tuple(daemon, h)
@@ -4391,6 +4394,42 @@ CASES.update({'move-replay-' + action: lambda daemon, action=action: move_replay
                              'directory')})
 
 
+def move_replay_protected_root(daemon):
+    # A load replays a terminal Move claim through the checking setter. A root that a
+    # later directory.default protects holds the download and names the reason in
+    # d.message; a replay that succeeds retires only that text.
+    call = daemon.call
+    job = 'a' * 32
+    h = daemon.fixture('replay-protected', start=False)
+    receipt = call('d.stop_close_claim', h, job)
+    claim = daemon.session / '.rutorrent-stop-intents' / (h + '.claim')
+    root = '/data/moved'
+    daemon.stop()
+    claim.write_text('T\n' + claim.read_text() + 'K\n' + '%04x:' % len(root) + root)
+    with open(daemon.directory / 'test.rc', 'a') as rc:
+        rc.write('directory.default.set=' + root + '/incoming\n')
+    daemon.start()
+    daemon.wait(lambda: startup_records(daemon), 'startup-load record')
+    reason = "Download directory is protected: '" + root + "/incoming'."
+    log = (daemon.directory / 'native.log').read_text()
+    assert 'Stop claim terminal replay held startup: ' + h + ': ' + reason in log, log[-2000:]
+    expect_fault(lambda: call('d.replay_stop_close_claim', h, job), reason)
+    assert call('d.message', h) == 'Stop claim terminal replay held startup: ' + reason
+    assert call('d.stop_close_claim_state', h, job) == 'terminal|K|' + receipt
+    assert call('d.directory', h) == '/data/dl'
+    call('directory.default.set', '', '/data/dl')
+    assert call('d.replay_stop_close_claim', h, job) == 0
+    assert call('d.stop_close_claim_state', h, job) == 'done|K|' + receipt
+    assert call('d.directory', h) == root
+    assert call('d.message', h) == ''
+    call('d.message.set', h, 'independent')
+    assert call('d.replay_stop_close_claim', h, job) == 0
+    assert call('d.message', h) == 'independent'
+
+
+CASES.update({'move-replay-protected-root': move_replay_protected_root})
+
+
 def directory_default_explicit(daemon):
     # Clients send directory.default itself on add and Move; its ancestors stay protected.
     default = daemon.call('directory.default')
@@ -4408,8 +4447,21 @@ def directory_default_explicit(daemon):
     expect_fault(lambda: daemon.call('d.directory.set', h, str(pathlib.PurePosixPath(default).parent)), 'protected')
     m = daemon.fixture('default-claim', start=False, multi=True)
     token = daemon.call('d.stop_close_claim', m, 'a' * 32).split('|')[0]
+    for method in ('d.directory.set', 'd.directory.base.set'):
+        expect_fault(lambda: daemon.call(method, m, default + '/elsewhere'), 'reserved for a file operation')
+    assert daemon.call('d.directory', m) == default.rstrip('/') + '/default-claim'
     assert daemon.call('d.directory.set_if_stop_close_claim', m, token, default) == 1
     assert daemon.call('d.directory', m) == default.rstrip('/') + '/default-claim'
+    expect_fault(lambda: daemon.call('d.directory.base.set_if_stop_close_claim', m, token, default),
+                 "Download directory is protected: '" + default + "'")
+    # Only a single-file torrent may use the default itself as its base; the refusal stays visible.
+    info = fixture_info('default-base', multi=True)
+    b = hashlib.sha1(encode(info)).hexdigest().upper()
+    (daemon.directory / 'default-base.torrent').write_bytes(encode({'info': info}))
+    assert daemon.call('load.normal', '', '/data/default-base.torrent', 'd.directory.base.set=' + default) == 0
+    daemon.wait(lambda: daemon.call('d.hash', b) == b, 'default base load')
+    message = daemon.call('d.message', b)
+    assert "Download directory is protected: '" + default + "'" in message, message
 
 
 def load_refuses_move_claim(daemon):

@@ -248,17 +248,6 @@ inline std::string record(core::Download* download, bool require_durable = false
 }
 
 
-inline thread_local unsigned restore_path_depth = 0;
-struct ScopedRestorePath {
-  explicit ScopedRestorePath(bool enabled) : enabled_(enabled) { if (enabled_) ++restore_path_depth; }
-  ~ScopedRestorePath() { if (enabled_) --restore_path_depth; }
-  ScopedRestorePath(const ScopedRestorePath&) = delete;
-  ScopedRestorePath& operator=(const ScopedRestorePath&) = delete;
-private:
-  bool enabled_;
-};
-inline bool restoring_path() { return restore_path_depth != 0; }
-
 struct Lease {
   std::string token;
   std::string job;
@@ -433,6 +422,12 @@ inline bool terminal_activity_allowed(core::Download* download) {
 inline std::string receipt(const Lease& claim) {
   return claim.token + "|" + std::to_string(claim.state) + "|" + std::to_string(claim.open) +
          "|" + std::to_string(claim.active) + "|" + claim.local_id;
+}
+
+inline constexpr const char* replay_held_message = "Stop claim terminal replay held startup: ";
+
+inline void retire_replay_hold(core::Download* download) {
+  if (download->message().starts_with(replay_held_message)) download->set_message(std::string());
 }
 
 inline thread_local core::Download* owner_restore_target = nullptr;

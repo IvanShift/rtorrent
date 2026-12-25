@@ -424,8 +424,8 @@ DownloadFactory::receive_success() {
   }
 
   try {
-    // Restoring a saved directory is allowed while a move claim keeps the download closed.
-    stop_intent::ScopedRestorePath restore(m_session);
+    // A session load restores the saved directory even under a move claim: the claim
+    // keeps the download closed and its owner sets the final path.
     if (!m_session)
       stop_intent::require_unleased(download);
 
@@ -577,7 +577,8 @@ DownloadFactory::receive_success() {
             rpc::call_command("d.replay_stop_close_claim", claim.job, rpc::make_target(download));
         } catch (const std::exception& e) {
           session_event_ready = false;
-          lt_log_print(torrent::LOG_ERRORS, "Stop claim terminal replay held startup: %s", e.what());
+          lt_log_print(torrent::LOG_ERRORS, "%s%s: %s", stop_intent::replay_held_message, rr_hash.c_str(), e.what());
+          download->set_message(stop_intent::replay_held_message + std::string(e.what()));
         }
       }
     }
